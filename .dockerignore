@@ -1,0 +1,7 @@
+.env
+*.db
+*.db-*
+__pycache__/
+mock_test/
+tests/
+.git/

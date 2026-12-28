@@ -1,0 +1,19 @@
+.env
+*.db
+*.db-*
+__pycache__/
+# Javoblar kaliti internetga chiqmasin
+mock_test/
+# Maxfiy sozlamalar, baza nusxalari va o'quvchilar ma'lumotlari
+.env.*
+!.env.example
+*.db.*
+*.sqlite*
+*.bak
+*.log
+*.csv
+*.pdf
+*.pem
+*.key
+.venv/
+venv/
