@@ -729,8 +729,43 @@ async def user_action(call: CallbackQuery, db: DB, bot: Bot):
 
 
 @admin_menu.message(F.text == BTN_RATING)
+async def rating_menu(message: Message, state: FSMContext, db: DB, bot: Bot):
+    await leave_step(message, state)
+    tests = db.tests()[:90]
+    if not tests:
+        return await bot.send_message(message.from_user.id, "Hali test yo'q.")
+    await bot.send_message(message.from_user.id, "Qaysi testning reytingi kerak?", reply_markup=keyboard(
+        *[[(f"🏆 {t['title']}", f"adm:rt:{t['id']}")] for t in tests],
+        [("📚 Barcha testlar bo'yicha", "adm:rating")],
+    ))
+
+
+@admin.callback_query(F.data.regexp(r"^adm:rt:\d{1,15}$"))
+async def test_rating(call: CallbackQuery, db: DB, bot: Bot):
+    await ack(call)
+    chat, test = call.from_user.id, db.test(int(call.data.split(":")[2]))
+    if not test:
+        return await bot.send_message(chat, "Test topilmadi.")
+    title = escape(test["title"])
+    # results ball bo'yicha, teng bo'lsa kam vaqt sarflagani bo'yicha tartiblangan
+    done = [r for r in db.results(test["id"]) if r["status"] != "active"]
+    if not done:
+        return await bot.send_message(chat, f"«{title}» reytingi hali bo'sh: hech kim yakunlamagan.")
+    total = len(load(test["key"]))
+    rows = [(place, r["name"], r["score"], total, percent(r["score"], total), duration(r["ended"] - r["started"]))
+            for place, r in enumerate(done, 1)]
+    text = f"🏆 <b>{title}</b>\n\n" + "\n".join(
+        f"{MEDALS.get(place, '')}{place}. {escape(name)} — <b>{score}/{total}</b> ({share}%, {spent})"
+        for place, name, score, total, share, spent in rows[:RATING_TOP])
+    if len(rows) > RATING_TOP:
+        text += f"\n… jami {len(rows)} ta, to'liq ro'yxat faylda"
+    await bot.send_message(chat, text)
+    await bot.send_document(chat, csv_file(
+        f"reyting_{test['id']}.csv", ["O'rin", "Ism familiya", "Ball", "Jami savollar", "Foiz", "Sarflangan vaqt"], rows))
+
+
 @admin_menu.callback_query(F.data == "adm:rating")
-async def admin_rating(event: Message | CallbackQuery, state: FSMContext, db: DB, bot: Bot):
+async def admin_rating(event: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     await leave_step(event, state)
     chat, rating = event.from_user.id, db.rating()
     if not rating:
@@ -740,7 +775,7 @@ async def admin_rating(event: Message | CallbackQuery, state: FSMContext, db: DB
         f"({percent(r['score'], r['total'])}%, {r['tests']} ta test)"
         for place, r in enumerate(rating[:RATING_TOP], 1)
     ]
-    text = "🏆 <b>Umumiy reyting</b>\n\n" + "\n".join(lines)
+    text = "📚 <b>Barcha testlar bo'yicha reyting</b>\n\n" + "\n".join(lines)
     if len(rating) > RATING_TOP:
         text += f"\n… jami {len(rating)} ta, to'liq ro'yxat faylda"
     await bot.send_message(chat, text)

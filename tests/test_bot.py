@@ -387,6 +387,30 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(isinstance(m, SendDocument) for m in SESSION.sent))
         self.assertNotIn("\n21. ", text)
 
+    async def test_rating_per_test(self):
+        self.assertIn("test yo'q", await self.say(ADMIN, app.BTN_RATING))
+        key = dict.fromkeys(range(1, 11), "A")
+        one, two, empty = (self.db.add_test(t, "F", key, 30) for t in ("Bir <1>", "Ikki", "Bo'sh"))
+        for uid, name in ((ALI, "Ali Valiyev"), (VALI, "Vali Aliyev"), (4, "Olim Karimov")):
+            self.db.save_user(uid, name)
+        for uid, test, score, spent in ((ALI, one, 5, 70), (VALI, one, 5, 60), (ALI, two, 9, 10)):
+            self.db.finish(self.db.start(uid, test, 0, 99), "finished", spent, score)
+        self.db.start(4, one, 0, 99)  # hali ishlayapti: reytingga kirmaydi
+        await self.say(ADMIN, app.BTN_RATING)
+        self.assertEqual([r[0].callback_data for r in SESSION.sent[-1].reply_markup.inline_keyboard],
+                         [f"adm:rt:{empty}", f"adm:rt:{two}", f"adm:rt:{one}", "adm:rating"])
+        self.assertEqual((await self.tap(ADMIN, f"adm:rt:{one}")).strip(),
+                         "🏆 <b>Bir &lt;1&gt;</b>\n\n🥇 1. Vali Aliyev — <b>5/10</b> (50%, 1 daq 0 son)\n"
+                         "🥈 2. Ali Valiyev — <b>5/10</b> (50%, 1 daq 10 son)")
+        self.assertIn("1;Vali Aliyev;5;10;50;1 daq 0 son", SESSION.sent[-1].document.data.decode("utf-8-sig"))
+        text = await self.tap(ADMIN, f"adm:rt:{two}")
+        self.assertIn("🥇 1. Ali Valiyev — <b>9/10</b>", text)
+        self.assertNotIn("Vali Aliyev", text)
+        self.assertIn("hali bo'sh", await self.tap(ADMIN, f"adm:rt:{empty}"))
+        self.assertNotIn("Vali Aliyev", await self.tap(ALI, f"adm:rt:{one}"))  # o'quvchi ko'ra olmaydi
+        self.db.set_status(one, "deleted")
+        self.assertIn("topilmadi", await self.tap(ADMIN, f"adm:rt:{one}"))
+
     async def test_failed_pdf_does_not_start_timer(self):
         await self.create_test()
         await self.join(ALI, "Ali Valiyev")
@@ -414,7 +438,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.tap(ALI, "go:1")
         await self.say(ALI, "abc")
         await self.tap(ALI, "end:1")
-        checks = {app.BTN_NEW: "1/5", app.BTN_RESULTS: "Qaysi test", app.BTN_RATING: "🥇 1. Ali Valiyev"}
+        checks = {app.BTN_NEW: "1/5", app.BTN_RESULTS: "Qaysi test", app.BTN_RATING: "reytingi kerak"}
         for state in (None, app.NewTest.title, app.NewTest.key, app.NewTest.window, app.NewTest.minutes,
                       app.EditTest.window, app.EditTest.minutes):
             for button, want in checks.items():

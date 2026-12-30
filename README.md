@@ -36,7 +36,8 @@ Admin test yechmaydi, unga faqat admin panel ko'rinadi.
   natijalari saqlanib qoladi.
 - **Testni o'chirish**: ro'yxatdan keraksiz testni tanlab, tasdiqlab o'chirish.
 - **Hozir yakunlash**: testni yopadi, ishlayotganlarning javobini darhol tekshirib, natijasini yuboradi.
-- **Reyting** (faqat adminga ko'rinadi): barcha testlardagi to'g'ri javoblar yig'indisi, eng yuqori 20 kishi va
+- **Reyting** (faqat adminga ko'rinadi): test tanlanadi va o'sha testning reytingi chiqadi. Ro'yxat oxiridagi
+  **Barcha testlar bo'yicha**: barcha testlardagi to'g'ri javoblar yig'indisi, eng yuqori 20 kishi va
   to'liq CSV. Ball teng bo'lsa, kam vaqt sarflagan yuqorida. O'chirilgan testlar hisoblanmaydi.
   Yonida foiz ham turadi: to'g'ri javoblar / o'quvchi ishlagan testlardagi jami savollar. O'rin ball bo'yicha.
 
