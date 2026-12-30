@@ -25,7 +25,10 @@ Kodni yangilash: `railway up`. Baza Volume'da (`/data/bot.db`) saqlanib qoladi.
 
 ## Admin: `/start` yoki `/admin`
 Admin test yechmaydi, unga faqat admin panel ko'rinadi.
-- **Yangi test**: nom → savollar PDF → kalit PDF → vaqt (daqiqa) → tasdiqlash.
+- **Yangi test**: nom → savollar PDF → kalit PDF → soat oralig'i (`19:00-21:00`) → daqiqa → tasdiqlash.
+  Test shu vaqtda o'zi ochiladi va yopiladi (Toshkent vaqti, eng yaqin kun, bir marta). O'quvchining vaqti yopilish
+  soatidan oshmaydi. Ochilganda o'quvchilarga, tugashiga 10 daqiqa qolganda ishlayotganlarga xabar boradi, yopilganda
+  natijalar adminga keladi.
 - **Natijalar** → test: natijalar (Excel ochadigan CSV), vaqtni o'zgartirish, yopish, o'chirish.
 - **Yangi o'quvchi**: ro'yxatdan o'tgach adminga so'rov keladi (Qabul qilish / Rad etish). Qabul qilinmaguncha
   testlar ochilmaydi. Kutayotganlar **O'quvchilar** bo'limida ham ko'rinadi.

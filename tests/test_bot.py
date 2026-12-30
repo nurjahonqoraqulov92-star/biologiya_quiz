@@ -1,10 +1,13 @@
 """Ishga tushirish: python -m unittest discover tests   (Telegram'ga ulanmaydi)"""
+import asyncio
 import random
+import sqlite3
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -22,6 +25,15 @@ from db import DB
 from names import BadName, clean_name
 
 ADMIN, ALI, VALI = 1, 2, 3
+
+
+def at(hours, minutes=0, days=0):
+    """2027-01-05 dagi Toshkent vaqti."""
+    return (datetime(2027, 1, 5, tzinfo=app.TASHKENT) + timedelta(days=days, hours=hours, minutes=minutes)).timestamp()
+
+
+def clock_at(ts):
+    return mock.patch.object(app.time, "time", return_value=ts)
 
 
 def make_pdf(*lines):
@@ -106,6 +118,50 @@ class Railway(unittest.TestCase):
             self.assertEqual(Path(app.db_path()), Path("/data/bot.db"))
 
 
+class Windows(unittest.TestCase):
+    def test_parse(self):
+        for text in ("19:00-21:00", " 19.00 21.00 ", "19:00 – 21:00", "19:00—21:00", "19:00 dan 21:00 gacha",
+                     "19:00\n21:00"):
+            self.assertEqual(app.parse_window(text), (1140, 1260), text)
+        self.assertEqual(app.parse_window("7:05-24:00"), (425, 0))
+        for text in (None, "", "19:00", "19-21", "25:00-26:00", "19:60-21:00", "19:00-19:00", "00:00-24:00", "24:00-01:00",
+                     "19:0021:00", "abc", "19:00-21:00-22:00", "-19:00-21:00"):
+            self.assertIsNone(app.parse_window(text), text)
+
+    def test_next_window(self):
+        for now, want in ((at(15), (at(19), at(21))), (at(19), (at(19), at(21))), (at(20), (at(19), at(21))),
+                          (at(21), (at(19, days=1), at(21, days=1))), (at(22), (at(19, days=1), at(21, days=1)))):
+            self.assertEqual(app.next_window(1140, 1260, now), want)
+        # yarim tundan o'tadigan oraliq
+        self.assertEqual(app.window_minutes(1380, 60), 120)
+        self.assertEqual(app.next_window(1380, 60, at(12)), (at(23), at(25)))
+        self.assertEqual(app.next_window(1380, 60, at(0, 30)), (at(-1), at(1)))
+        self.assertEqual(app.next_window(1380, 60, at(1)), (at(23), at(25)))
+
+    def test_old_database_is_upgraded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "old.db")
+            con = sqlite3.connect(path)
+            con.executescript("""
+                CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE tests(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, file_id TEXT NOT NULL,
+                    key TEXT NOT NULL, minutes INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open');
+                CREATE TABLE attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                    test_id INTEGER NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
+                    answers TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'active', ended REAL,
+                    score INTEGER, UNIQUE(user_id, test_id));
+                INSERT INTO users VALUES(2,'Ali Valiyev');
+                INSERT INTO tests(title,file_id,key,minutes) VALUES('Eski','F','{"1":"A"}',30);
+                INSERT INTO attempts(user_id,test_id,started,deadline) VALUES(2,1,0,99);""")
+            con.close()
+            for _ in range(2):  # ikkinchi ochilishda ham xato bermaydi
+                db = DB(path)
+                self.assertEqual((db.test(1)["title"], db.test(1)["closes"], db.active(2)["warned"]), ("Eski", None, 0))
+                self.assertEqual(app.phase(db.test(1), at(12)), "open")
+                self.assertEqual(db.to_announce(at(12)) + db.to_close(at(12)), [])
+                db.con.close()
+
+
 class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
@@ -170,7 +226,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.say(ADMIN, pdf=make_pdf("savollar"))
         self.assertIn("3 ta javob", await self.say(ADMIN, pdf=make_pdf("1-A 2-B 3-C")))
         await self.say(ADMIN, "abc")
-        await self.say(ADMIN, "30")
+        self.assertIn("tushunarsiz", await self.say(ADMIN, "60"))
+        now = time.time()  # hozir ochiq bo'lgan oraliq
+        await self.say(ADMIN, f"{app.hour(now - 3600)}-{app.hour(now + 7200)}")
+        self.assertIn("180 gacha", await self.say(ADMIN, "181"))
+        self.assertIn("darhol ochiladi", await self.say(ADMIN, "30"))
         await self.tap(ADMIN, "adm:save")
         self.assertEqual(self.db.test(1)["minutes"], 30)
 
@@ -294,8 +354,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.tap(ALI, "go:1")
         await self.say(ALI, "abc")
         await self.tap(ALI, "end:1")
-        checks = {app.BTN_NEW: "1/4", app.BTN_RESULTS: "Qaysi test", app.BTN_RATING: "🥇 1. Ali Valiyev"}
-        for state in (None, app.NewTest.title, app.NewTest.key, app.NewTest.minutes, app.EditTest.minutes):
+        checks = {app.BTN_NEW: "1/5", app.BTN_RESULTS: "Qaysi test", app.BTN_RATING: "🥇 1. Ali Valiyev"}
+        for state in (None, app.NewTest.title, app.NewTest.key, app.NewTest.window, app.NewTest.minutes,
+                      app.EditTest.window, app.EditTest.minutes):
             for button, want in checks.items():
                 ctx = DISPATCHER.fsm.get_context(BOT, ADMIN, ADMIN)
                 await ctx.set_state(state)
@@ -409,6 +470,93 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Salom, Ali", await self.say(ALI, "/start"))
         await self.tap(ALI, "go:2")
         self.assertIsNotNone(self.db.active(ALI))
+
+    async def run_tick(self):
+        SESSION.sent.clear()
+        await app.tick(BOT, self.db, {ADMIN})
+        while app.TASKS:
+            await asyncio.gather(*app.TASKS)
+        return [(m.chat_id, getattr(m, "text", None)) for m in SESSION.sent]
+
+    async def test_scheduled_test(self):
+        for uid, name in ((ALI, "Ali Valiyev"), (VALI, "Vali Aliyev"), (4, "Olim Karimov")):
+            await self.join(uid, name)
+        self.db.block(4)
+        self.db.add_pending(5, "Kutgan Odam", "x")
+        test = self.db.add_test("Jadval <1>", "F", {1: "A", 2: "B"}, 60, at(19), at(21))
+        with clock_at(at(18, 59)):
+            self.assertEqual(await self.run_tick(), [])
+            await self.say(ALI, app.BTN_TESTS)
+            self.assertIn("bugun 19:00 da ochiladi", SESSION.sent[0].reply_markup.inline_keyboard[0][0].text)
+            self.assertIn("hali ochilmagan", await self.tap(ALI, f"test:{test}"))
+            self.assertIsNone(SESSION.sent[-1].reply_markup)
+            self.assertIn("hali ochilmagan", await self.tap(ALI, f"go:{test}"))
+            self.assertFalse(any(isinstance(m, SendDocument) for m in SESSION.sent))
+            self.assertIn("kutilmoqda", await self.tap(ADMIN, f"adm:t:{test}"))
+        with clock_at(at(19)):
+            sent = await self.run_tick()
+            self.assertEqual([uid for uid, _ in sent], [ALI, VALI])  # bloklangan va kutayotganga bormaydi
+            self.assertIn("Test boshlandi: Jadval &lt;1&gt;", sent[0][1])
+            self.assertEqual(await self.run_tick(), [])
+            self.assertIn("60 daqiqa", await self.tap(ALI, f"go:{test}"))
+            self.assertEqual(self.db.active(ALI)["deadline"], at(20))
+            await self.say(ALI, "ab")
+        with clock_at(at(19, 49)):
+            self.assertEqual(await self.run_tick(), [])
+        with clock_at(at(19, 50)):
+            sent = await self.run_tick()
+            self.assertEqual([uid for uid, _ in sent], [ALI])
+            self.assertIn("10 daqiqa", sent[0][1])
+            self.assertEqual(await self.run_tick(), [])
+        with clock_at(at(20)):
+            self.assertIn("Vaqt tugadi", (await self.run_tick())[0][1])
+            self.assertEqual(self.db.test(test)["status"], "open")
+        with clock_at(at(20, 30)):  # kech kelganga 21:00 gacha
+            self.assertIn("30 daq 0 son", await self.tap(VALI, f"test:{test}"))
+            self.assertIn("Vaqt boshlandi: <b>30 daq 0 son</b>", await self.tap(VALI, f"go:{test}"))
+            self.assertEqual(self.db.active(VALI)["deadline"], at(21))
+        with clock_at(at(21)):
+            sent = await self.run_tick()
+            self.assertEqual([uid for uid, _ in sent], [VALI, ADMIN, ADMIN, ADMIN])
+            self.assertIn("yopildi", sent[1][1])
+            self.assertIn("1. Ali Valiyev — 2/2", sent[2][1])
+            self.assertIsInstance(SESSION.sent[-1], SendDocument)
+            self.assertEqual(self.db.test(test)["status"], "closed")
+            self.assertEqual(await self.run_tick(), [])
+            self.db.unblock(4)
+            self.assertIn("yopilgan", await self.tap(4, f"go:{test}"))
+            self.assertIn("yangi test yo'q", await self.say(4, app.BTN_TESTS))
+            # muddati o'tgan testni ochish yangi vaqt so'raydi
+            self.assertIn("19:00-21:00", await self.tap(ADMIN, f"adm:tog:{test}"))
+            await self.say(ADMIN, "19:00-21:00")
+            self.assertIn("ertaga 19:00", await self.say(ADMIN, "120"))
+        with clock_at(at(19, days=1)):
+            self.assertEqual([uid for uid, _ in await self.run_tick()], [4])  # ishlaganlarga aytilmaydi
+
+    async def test_old_test_keeps_working_without_window(self):
+        await self.join(ALI, "Ali Valiyev")
+        test = self.db.add_test("Eski", "F", {1: "A"}, 40)
+        before = tuple(self.db.test(test))
+        await self.tap(ADMIN, f"adm:tog:{test}")
+        self.assertEqual(self.db.test(test)["status"], "closed")
+        self.assertIn("🟢 ochiq", await self.tap(ADMIN, f"adm:tog:{test}"))
+        self.assertEqual(tuple(self.db.test(test)), before)
+        self.assertEqual(await self.run_tick(), [])
+        self.assertIn("40 daqiqa", await self.tap(ALI, f"go:{test}"))
+
+    async def test_stopped_scheduled_test_reports_once(self):
+        await self.join(ALI, "Ali Valiyev")
+        test = self.db.add_test("T", "F", {1: "A"}, 8, at(19), at(21))
+        with clock_at(at(19)):
+            await self.run_tick()
+            await self.tap(ALI, f"go:{test}")
+            self.assertEqual(await self.run_tick(), [])  # 8 daqiqalik testda eslatma yo'q
+            await self.tap(ADMIN, f"adm:stopyes:{test}")
+        with clock_at(at(21)):
+            self.assertEqual(await self.run_tick(), [])
+        # o'chirilgan test vaqt o'zgartirish bilan tirilmaydi
+        self.db.set_status(test, "deleted")
+        self.assertFalse(self.db.set_window(test, 0, 9, 5))
 
     async def test_same_names(self):
         await self.create_test()
@@ -529,15 +677,15 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.say(ADMIN, app.BTN_TESTS)  # menyu tugmasi test nomi bo'lib qolmaydi
         await self.say(ADMIN, "Hujayra")
         self.assertIn("kaliti", await self.say(ADMIN, pdf=make_pdf("Kalit", "1-A 2-B 3-C")))
-        self.assertIn("3/4", await self.say(ADMIN, pdf=make_pdf("1. Hujayra nima", "A) x B) y")))
+        self.assertIn("3/5", await self.say(ADMIN, pdf=make_pdf("1. Hujayra nima", "A) x B) y")))
 
     async def test_odd_input_never_crashes(self):
         texts = [None, "", "/x", "<b>&", "😀", "abc", "1a 2b", "9" * 4000, "/cancel", app.BTN_TESTS]
         data = ["", "test:99", "go:99", "end:99", "adm:t:99", "adm:save", "adm:drop", "adm:users", "adm:rating",
                 "adm:tests", "reg:ok", "reg:edit", "test:" + "9" * 50, "go:" + "9" * 50, "adm:t:" + "9" * 50]
         await self.create_test()
-        steps = {ADMIN: [None, app.NewTest.title, app.NewTest.pdf, app.NewTest.key, app.NewTest.minutes,
-                         app.NewTest.confirm], ALI: [None, app.Register.name, app.Register.confirm]}
+        steps = {ADMIN: [None, app.NewTest.title, app.NewTest.pdf, app.NewTest.key, app.NewTest.window, app.NewTest.minutes,
+                         app.NewTest.confirm, app.EditTest.window, app.EditTest.minutes], ALI: [None, app.Register.name, app.Register.confirm]}
         with self.assertNoLogs("bot", "ERROR"):
             for uid, states in steps.items():
                 for state in states:
@@ -546,8 +694,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                             ctx = DISPATCHER.fsm.get_context(BOT, uid, uid)
                             await ctx.clear()
                             await ctx.set_state(state)
-                            if state in (app.NewTest.minutes, app.NewTest.confirm):
-                                await ctx.set_data({"title": "x", "file_id": "F", "key": {1: "A"}, "minutes": 5})
+                            if state in (app.NewTest.minutes, app.NewTest.confirm, app.EditTest.window, app.EditTest.minutes):
+                                await ctx.set_data({"title": "x", "file_id": "F", "key": {1: "A"}, "minutes": 5,
+                                                    "start": 0, "end": 60, "test_id": 1})
                             if state == app.Register.confirm:
                                 await ctx.set_data({"name": "Ali Valiyev"})
                             await kind(uid, item)
@@ -563,8 +712,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_admin_manage(self):
         await self.create_test()
         await self.tap(ADMIN, "adm:min:1")
-        await self.say(ADMIN, "45")
-        self.assertEqual(self.db.test(1)["minutes"], 45)
+        with clock_at(at(15)):
+            await self.say(ADMIN, "19:00-21:00")
+            self.assertIn("bugun 19:00 – 21:00", await self.say(ADMIN, "45"))
+        test = self.db.test(1)
+        self.assertEqual((test["minutes"], test["opens"], test["closes"]), (45, at(19), at(21)))
         await self.tap(ADMIN, "adm:tog:1")
         self.assertEqual(self.db.test(1)["status"], "closed")
         await self.join(ALI, "Ali Valiyev")

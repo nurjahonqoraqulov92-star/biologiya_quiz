@@ -2,6 +2,7 @@ import asyncio
 import csv
 import io
 import logging
+import math
 import os
 import re
 import sys
@@ -30,7 +31,8 @@ from names import BadName, clean_name
 
 BASE = Path(__file__).parent
 TASHKENT = timezone(timedelta(hours=5))
-MAX_MINUTES = 1440
+DAY_MINUTES = 1440
+WARN_BEFORE = 10 * 60  # tugashiga shuncha soniya qolganda eslatiladi
 MAX_KEY_SIZE = 20 * 1024 * 1024  # Telegram botlari uchun yuklab olish chegarasi
 
 BTN_TESTS = "📝 Testlar"
@@ -80,11 +82,13 @@ class NewTest(StatesGroup):
     title = State()
     pdf = State()
     key = State()
+    window = State()
     minutes = State()
     confirm = State()
 
 
 class EditTest(StatesGroup):
+    window = State()
     minutes = State()
 
 
@@ -96,6 +100,63 @@ def keyboard(*rows):
 
 def clock(ts):
     return datetime.fromtimestamp(ts, TASHKENT).strftime("%H:%M:%S")
+
+
+def parse_window(text):
+    """'19:00-21:00' -> (boshi, oxiri), yarim tundan boshlab daqiqada. Tushunarsiz bo'lsa None."""
+    time_re = r"([0-9]{1,2})[:.]([0-9]{2})"
+    m = re.fullmatch(rf"{time_re}\s*(?:[-–—]|dan\b|\s)\s*{time_re}(?:\s*gacha)?", (text or "").strip().lower())
+    if not m:
+        return None
+    h1, m1, h2, m2 = map(int, m.groups())
+    if (h2, m2) == (24, 0):
+        h2 = 0
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59 or (h1, m1) == (h2, m2):
+        return None
+    return h1 * 60 + m1, h2 * 60 + m2
+
+
+def window_minutes(start, end):
+    return (end - start) % DAY_MINUTES  # yarim tundan o'tsa ham to'g'ri
+
+
+def next_window(start, end, now):
+    """Eng yaqin tugamagan oraliq (opens, closes). Kechagisi yarim tundan o'tgan bo'lishi mumkin."""
+    midnight = datetime.fromtimestamp(now, TASHKENT).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    for day in (-1, 0, 1):
+        opens = midnight + (day * DAY_MINUTES + start) * 60
+        closes = opens + window_minutes(start, end) * 60
+        if closes > now:
+            return opens, closes
+
+
+def hour(ts):
+    return datetime.fromtimestamp(ts, TASHKENT).strftime("%H:%M")
+
+
+def day(ts, now):
+    date = datetime.fromtimestamp(ts, TASHKENT).date()
+    days = (date - datetime.fromtimestamp(now, TASHKENT).date()).days
+    return {0: "bugun", 1: "ertaga"}.get(days) or date.strftime("%d.%m")
+
+
+def window_text(opens, closes, now):
+    return f"{day(opens, now)} {hour(opens)} – {hour(closes)}"
+
+
+def phase(test, now):
+    """waiting (hali ochilmagan) | open | closed"""
+    if test["status"] != "open" or (test["closes"] is not None and test["closes"] <= now):
+        return "closed"
+    return "waiting" if test["opens"] is not None and test["opens"] > now else "open"
+
+
+PHASE_ICON = {"waiting": "🕓", "open": "🟢", "closed": "🔴"}
+
+
+def deadline_for(test, now):
+    end = now + test["minutes"] * 60
+    return end if test["closes"] is None else min(end, test["closes"])
 
 
 def duration(seconds):
@@ -177,13 +238,61 @@ async def stop_test(bot: Bot, db: DB, admin_id, test):
     await send_results(bot, admin_id, db, test)
 
 
-async def watch_deadlines(bot: Bot, db: DB):
+TASKS = set()  # havola saqlanmasa, asyncio vazifani yarim yo'lda o'chirib yuborishi mumkin
+
+
+def background(coro):
+    """Ommaviy xabarlar alohida ketadi: ular ketguncha boshqalarning taymeri kutib qolmaydi."""
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+
+
+async def broadcast(bot: Bot, messages):
+    for user_id, text, buttons in messages:
+        await notify(bot, user_id, text, buttons)
+        await asyncio.sleep(0.05)
+
+
+async def report_closed(bot: Bot, db: DB, admin_ids, test):
+    for admin_id in admin_ids:
+        await notify(bot, admin_id, f"⏰ «{escape(test['title'])}» vaqti tugadi va yopildi.")
+        try:
+            await send_results(bot, admin_id, db, test)
+        except Exception:
+            log.exception("Natijalar adminga yuborilmadi (%s)", admin_id)
+
+
+async def tick(bot: Bot, db: DB, admin_ids):
+    """Vaqti kelgan ishlar. Belgi xabardan oldin yoziladi: qayta ishga tushganda xabar takrorlanmaydi."""
+    for attempt in db.overdue(time.time()):
+        await expire(bot, db, attempt)
+        await asyncio.sleep(0.05)
+    now = time.time()
+    warnings = []
+    for a in db.to_warn(now, WARN_BEFORE):
+        db.set_warned(a["id"])
+        warnings.append((a["user_id"], f"⏳ «{escape(a['title'])}» tugashiga "
+                                       f"<b>{math.ceil((a['deadline'] - now) / 60)} daqiqa</b> qoldi. "
+                                       "Javoblaringizni yuborib ulguring!", None))
+    if warnings:
+        background(broadcast(bot, warnings))
+    for test in db.to_announce(now):
+        db.set_announced(test["id"])
+        text = (f"🔔 <b>Test boshlandi: {escape(test['title'])}</b>\n"
+                f"Soat {hour(test['closes'])} gacha ochiq. Sizga {test['minutes']} daqiqa beriladi.")
+        buttons = keyboard([("📝 Testni ko'rish", f"test:{test['id']}")])
+        background(broadcast(bot, [(u, text, buttons) for u in db.audience(test["id"]) if u not in admin_ids]))
+    for test in db.to_close(now):
+        db.set_status(test["id"], "closed")
+        background(report_closed(bot, db, admin_ids, test))
+
+
+async def watch_deadlines(bot: Bot, db: DB, admin_ids):
     # Muddat bazada turadi, shuning uchun bot qayta ishga tushsa ham taymer yo'qolmaydi
     while True:
         try:
-            for attempt in db.overdue(time.time()):
-                await expire(bot, db, attempt)
-                await asyncio.sleep(0.05)
+            await tick(bot, db, admin_ids)
         except Exception:
             log.exception("Taymer xatosi")
         await asyncio.sleep(1)
@@ -227,7 +336,7 @@ async def cancel(message: Message, state: FSMContext):
 async def new_test(event: Message | CallbackQuery, state: FSMContext, bot: Bot):
     await leave_step(event, state)
     await state.set_state(NewTest.title)
-    await bot.send_message(event.from_user.id, "1/4. Test nomini yozing:")
+    await bot.send_message(event.from_user.id, "1/5. Test nomini yozing:")
 
 
 @admin.message(NewTest.title, F.text)
@@ -237,7 +346,7 @@ async def new_title(message: Message, state: FSMContext):
         return await message.answer("Test nomini yozing: 60 belgidan oshmasin va / bilan boshlanmasin.")
     await state.update_data(title=title)
     await state.set_state(NewTest.pdf)
-    await message.answer("2/4. Savollar yozilgan <b>PDF</b> faylni yuboring:")
+    await message.answer("2/5. Savollar yozilgan <b>PDF</b> faylni yuboring:")
 
 
 def is_pdf(message: Message):
@@ -268,7 +377,7 @@ async def new_pdf(message: Message, state: FSMContext, bot: Bot):
     await state.update_data(file_id=message.document.file_id)
     await state.set_state(NewTest.key)
     await message.answer(
-        "3/4. <b>Javoblar kaliti</b> PDF faylini yuboring.\n"
+        "3/5. <b>Javoblar kaliti</b> PDF faylini yuboring.\n"
         "Fayl ichida, masalan: <code>1-A 2-B 3-C</code>\n"
         "Kalitni matn qilib yozsangiz ham bo'ladi."
     )
@@ -306,29 +415,53 @@ async def accept_key(message: Message, state: FSMContext, text: str, parse=parse
             "<code>1a 2b 3c</code>"
         )
     await state.update_data(key=key)
-    await state.set_state(NewTest.minutes)
+    await state.set_state(NewTest.window)
     await message.answer(
-        f"🔑 {len(key)} ta javob o'qildi:\n<code>{format_answers(key)}</code>\n\n"
-        "4/4. Test uchun vaqtni <b>daqiqada</b> kiriting (masalan, 60):"
+        f"🔑 {len(key)} ta javob o'qildi:\n<code>{format_answers(key)}</code>\n\n4/5. {ASK_WINDOW}"
     )
 
 
-async def read_minutes(message: Message):
+ASK_WINDOW = ("Test soat nechadan nechagacha ochiq bo'lsin? (Toshkent vaqti)\n"
+              "Masalan: <code>19:00-21:00</code>")
+
+
+@admin.message(StateFilter(NewTest.window, EditTest.window))
+async def set_window(message: Message, state: FSMContext):
+    window = parse_window(message.text)
+    if not window:
+        return await message.answer("❗️ Vaqt tushunarsiz. Boshlanish va tugash soatini shunday yozing: "
+                                    "<code>19:00-21:00</code>\nBekor qilish: /cancel")
+    await state.update_data(start=window[0], end=window[1])
+    is_new = await state.get_state() == NewTest.window.state
+    await state.set_state(NewTest.minutes if is_new else EditTest.minutes)
+    limit = window_minutes(*window)
+    await message.answer(
+        f"{'5/5. ' if is_new else ''}Har bir o'quvchiga necha <b>daqiqa</b> beriladi? 1 dan {limit} gacha son yozing.\n"
+        f"Butun oraliq uchun: <code>{limit}</code>"
+    )
+
+
+async def read_minutes(message: Message, limit):
     text = (message.text or "").strip()
-    if re.fullmatch(r"[0-9]{1,4}", text) and 1 <= int(text) <= MAX_MINUTES:
+    if re.fullmatch(r"[0-9]{1,4}", text) and 1 <= int(text) <= limit:
         return int(text)
-    await message.answer(f"1 dan {MAX_MINUTES} gacha butun son kiriting:")
+    await message.answer(f"1 dan {limit} gacha butun son kiriting:")
 
 
 @admin.message(NewTest.minutes)
 async def new_minutes(message: Message, state: FSMContext):
-    minutes = await read_minutes(message)
+    data = await state.get_data()
+    minutes = await read_minutes(message, window_minutes(data["start"], data["end"]))
     if minutes is None:
         return
-    data = await state.update_data(minutes=minutes)
+    await state.update_data(minutes=minutes)
     await state.set_state(NewTest.confirm)
+    now = time.time()
+    opens, closes = next_window(data["start"], data["end"], now)
     await message.answer(
-        f"<b>{escape(data['title'])}</b>\nSavollar: {len(data['key'])}\nVaqt: {minutes} daqiqa\n\n"
+        f"<b>{escape(data['title'])}</b>\nSavollar: {len(data['key'])}\n"
+        f"Ochiq: <b>{window_text(opens, closes, now)}</b>{' (darhol ochiladi)' if opens <= now else ''}\n"
+        f"Har bir o'quvchiga: {minutes} daqiqa\n\n"
         "Kalit to'g'riligini tekshiring. E'lon qilinsinmi?",
         reply_markup=keyboard([("✅ E'lon qilish", "adm:save"), ("❌ Bekor", "adm:drop")]),
     )
@@ -338,9 +471,12 @@ async def new_minutes(message: Message, state: FSMContext):
 async def save_test(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     data = await state.get_data()
     await state.clear()
-    db.add_test(data["title"], data["file_id"], data["key"], data["minutes"])
+    now = time.time()  # tasdiqlash kechikkan bo'lishi mumkin, kun qayta hisoblanadi
+    opens, closes = next_window(data["start"], data["end"], now)
+    db.add_test(data["title"], data["file_id"], data["key"], data["minutes"], opens, closes)
     await ack(call)
-    await bot.send_message(call.from_user.id, "✅ Test e'lon qilindi. Panel: /admin")
+    await bot.send_message(call.from_user.id, f"✅ Test e'lon qilindi. Ochiq: {window_text(opens, closes, now)}\n"
+                                              "O'zi ochiladi va yopiladi. Panel: /admin")
 
 
 @admin.callback_query(F.data == "adm:drop")
@@ -373,7 +509,7 @@ async def admin_tests(event: Message | CallbackQuery, state: FSMContext, db: DB,
     if not tests:
         return await bot.send_message(event.from_user.id, "Hali test yo'q.")
     await bot.send_message(event.from_user.id, "Qaysi testning natijalari kerak?", reply_markup=keyboard(*[
-        [(f"{'🟢' if t['status'] == 'open' else '🔴'} {t['title']}", f"adm:t:{t['id']}")]
+        [(f"{PHASE_ICON[phase(t, time.time())]} {t['title']}", f"adm:t:{t['id']}")]
         for t in tests
     ]))
 
@@ -563,14 +699,17 @@ def csv_file(name, header, rows):
 
 
 async def show_test(bot: Bot, user_id, db: DB, test):
-    is_open = test["status"] == "open"
-    i = test["id"]
+    now, i = time.time(), test["id"]
+    stage = phase(test, now)
+    is_open = stage != "closed"
+    label = {"waiting": "kutilmoqda", "open": "ochiq", "closed": "yopiq"}[stage]
+    window = window_text(test["opens"], test["closes"], now) if test["closes"] else "belgilanmagan"
     working = len(db.active_in(i))
-    stop = [[("⏹ Hozir yakunlash", f"adm:stop:{i}")]] if is_open or working else []
+    stop = [[("⏹ Hozir yakunlash", f"adm:stop:{i}")]] if stage == "open" or working else []
     await bot.send_message(
         user_id,
-        f"<b>{escape(test['title'])}</b>\nHolat: {'🟢 ochiq' if is_open else '🔴 yopiq'}\n"
-        f"Vaqt: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{format_answers(load(test['key']))}</code>",
+        f"<b>{escape(test['title'])}</b>\nHolat: {PHASE_ICON[stage]} {label}\n"
+        f"Soat oralig'i: {window}\nHar bir o'quvchiga: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{format_answers(load(test['key']))}</code>",
         reply_markup=keyboard(
             [("📊 Natijalarni ko'rish", f"adm:res:{i}"), ("⏱ Vaqtni o'zgartirish", f"adm:min:{i}")],
             [("🔴 Yopish" if is_open else "🟢 Ochish", f"adm:tog:{i}"),
@@ -591,14 +730,16 @@ async def test_action(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     if action == "t":
         await show_test(bot, chat, db, test)
     elif action == "tog":
-        db.set_status(test["id"], "closed" if test["status"] == "open" else "open")
+        now = time.time()
+        if phase(test, now) != "closed":
+            db.set_status(test["id"], "closed")
+        elif test["closes"] is None or test["closes"] > now:  # oraliqsiz eski test o'z holicha ochiladi
+            db.set_status(test["id"], "open")
+        else:  # muddati o'tgan: yangi vaqtsiz ochib bo'lmaydi
+            return await ask_window(bot, chat, state, test)
         await show_test(bot, chat, db, db.test(test["id"]))
     elif action == "min":
-        await state.set_state(EditTest.minutes)
-        await state.set_data({"test_id": test["id"]})
-        await bot.send_message(
-            chat, "Yangi vaqtni daqiqada kiriting (testni boshlab bo'lganlarga ta'sir qilmaydi):"
-        )
+        await ask_window(bot, chat, state, test)
     elif action == "stop":
         await bot.send_message(
             chat,
@@ -628,6 +769,15 @@ async def test_action(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
         await send_results(bot, chat, db, test)
 
 
+async def ask_window(bot: Bot, chat, state: FSMContext, test):
+    await state.set_state(EditTest.window)
+    await state.set_data({"test_id": test["id"]})
+    await bot.send_message(
+        chat, f"«{escape(test['title'])}» uchun yangi vaqt. {ASK_WINDOW}\n\n"
+              "Test shu vaqtda ochiladi. Boshlab bo'lganlarga ta'sir qilmaydi. Bekor qilish: /cancel"
+    )
+
+
 async def send_results(bot: Bot, chat, db: DB, test):
     results = db.results(test["id"])
     if not results:
@@ -653,12 +803,17 @@ async def send_results(bot: Bot, chat, db: DB, test):
 
 @admin.message(EditTest.minutes)
 async def edit_minutes(message: Message, state: FSMContext, db: DB):
-    minutes = await read_minutes(message)
+    data = await state.get_data()
+    minutes = await read_minutes(message, window_minutes(data["start"], data["end"]))
     if minutes is None:
         return
-    db.set_minutes((await state.get_data())["test_id"], minutes)
     await state.clear()
-    await message.answer(f"✅ Vaqt: {minutes} daqiqa. Panel: /admin")
+    now = time.time()
+    opens, closes = next_window(data["start"], data["end"], now)
+    if not db.set_window(data["test_id"], opens, closes, minutes):
+        return await message.answer("Test topilmadi. Panel: /admin")
+    await message.answer(f"✅ Ochiq: {window_text(opens, closes, now)}, har bir o'quvchiga {minutes} daqiqa. "
+                         "Panel: /admin")
 
 
 # Admin uchun oxirgi ishlovchilar: uning xabarlari o'quvchi bo'limiga o'tmaydi
@@ -760,11 +915,14 @@ async def list_tests(message: Message, db: DB):
             f"Siz «{escape(attempt['title'])}» testini ishlayapsiz.\n"
             f"⏳ Qoldi: {duration(attempt['deadline'] - time.time())}\n\n{HOW_TO}"
         )
-    tests = db.available_tests(message.from_user.id)[:90]
+    now = time.time()
+    tests = db.available_tests(message.from_user.id, now)[:90]
     if not tests:
         return await message.answer("Hozircha yangi test yo'q.")
     await message.answer("Testni tanlang:", reply_markup=keyboard(*[
-        [(f"{t['title']} · {t['minutes']} daq", f"test:{t['id']}")] for t in tests
+        [(f"🕓 {t['title']} · {day(t['opens'], now)} {hour(t['opens'])} da ochiladi"
+          if phase(t, now) == "waiting" else f"{t['title']} · {t['minutes']} daq", f"test:{t['id']}")]
+        for t in tests
     ]))
 
 
@@ -772,17 +930,29 @@ async def list_tests(message: Message, db: DB):
 async def test_info(call: CallbackQuery, db: DB, bot: Bot):
     await ack(call)
     test = db.test(int(call.data.split(":")[1]))
-    if not test or test["status"] != "open":
+    now = time.time()
+    if not test or phase(test, now) == "closed":
         return await bot.send_message(call.from_user.id, "Bu test yopilgan.")
     if db.attempted(call.from_user.id, test["id"]):
         return await bot.send_message(
             call.from_user.id, "Siz bu testni allaqachon boshlagansiz. Test faqat bir marta ishlanadi."
         )
+    about = f"<b>{escape(test['title'])}</b>\nSavollar: {len(load(test['key']))}\nVaqt: {test['minutes']} daqiqa\n"
+    if test["closes"]:
+        about += f"Ochiq: {window_text(test['opens'], test['closes'], now)}\n"
+    if phase(test, now) == "waiting":
+        return await bot.send_message(
+            call.from_user.id,
+            f"{about}\n🕓 Test hali ochilmagan. {day(test['opens'], now).capitalize()} soat {hour(test['opens'])} da "
+            "ochiladi, bot sizga xabar beradi.",
+        )
+    left = deadline_for(test, now) - now
+    if left < test["minutes"] * 60:
+        about += (f"\n⚠️ Test soat {hour(test['closes'])} da yopiladi. Hozir boshlasangiz, sizda "
+                  f"<b>{duration(left)}</b> bo'ladi.\n")
     await bot.send_message(
         call.from_user.id,
-        f"<b>{escape(test['title'])}</b>\nSavollar: {len(load(test['key']))}\n"
-        f"Vaqt: {test['minutes']} daqiqa\n\n"
-        f"{HOW_TO}\n\n"
+        f"{about}\n{HOW_TO}\n\n"
         "⚠️ Boshlashni bossangiz PDF yuboriladi va vaqt ketadi. Test faqat bir marta ishlanadi.",
         reply_markup=keyboard([("▶️ Boshlash", f"go:{test['id']}")]),
     )
@@ -794,10 +964,13 @@ async def begin(call: CallbackQuery, db: DB, bot: Bot):
     if not db.user(user_id):
         return await ack(call, "Avval ro'yxatdan o'ting: /start", show_alert=True)
     test = db.test(int(call.data.split(":")[1]))
-    if not test or test["status"] != "open":
+    now = time.time()
+    if not test or phase(test, now) == "closed":
         return await ack(call, "Bu test yopilgan.", show_alert=True)
-    seconds, now = test["minutes"] * 60, time.time()
-    attempt_id = db.start(user_id, test["id"], now, now + seconds)
+    if phase(test, now) == "waiting":
+        return await ack(call, f"Test hali ochilmagan. Ochilishi: {day(test['opens'], now)} {hour(test['opens'])}.",
+                         show_alert=True)
+    attempt_id = db.start(user_id, test["id"], now, deadline_for(test, now))
     if attempt_id is None:
         return await ack(
             call, "Siz bu testni ishlagansiz yoki hozir boshqa test ochiq.", show_alert=True
@@ -812,12 +985,14 @@ async def begin(call: CallbackQuery, db: DB, bot: Bot):
         return await notify(bot, user_id, "❗️ PDF yuborilmadi, vaqt boshlanmadi. Qayta urinib ko'ring.")
     # Vaqt PDF yetib borgandan keyin hisoblanadi
     now = time.time()
-    if not db.set_times(attempt_id, now, now + seconds):
-        return  # PDF ketayotganda admin testni yakunlagan, o'quvchi xabar olgan
+    deadline = deadline_for(test, now)
+    if not db.set_times(attempt_id, min(now, deadline), deadline):
+        return  # PDF ketayotganda test yakunlangan, o'quvchi xabar olgan
+    full = deadline - now >= test["minutes"] * 60
     await notify(
         bot, user_id,
-        f"⏱ Vaqt boshlandi: <b>{test['minutes']} daqiqa</b>\n"
-        f"Tugash vaqti: <b>{clock(now + seconds)}</b> (Toshkent)\n\n{HOW_TO}",
+        f"⏱ Vaqt boshlandi: <b>{f"{test['minutes']} daqiqa" if full else duration(deadline - now)}</b>\n"
+        f"Tugash vaqti: <b>{clock(deadline)}</b> (Toshkent)\n\n{HOW_TO}",
     )
 
 
@@ -945,7 +1120,7 @@ async def main():
     db = DB(db_path())
     bot = Bot(token, default=DefaultBotProperties(parse_mode="HTML"))
     dp = build_dispatcher(db, {int(i) for i in raw_ids.split(",")})
-    timer = asyncio.create_task(watch_deadlines(bot, db))
+    timer = asyncio.create_task(watch_deadlines(bot, db, dp["admin_ids"]))
     try:
         await dp.start_polling(bot)
     finally:

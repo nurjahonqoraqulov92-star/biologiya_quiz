@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS attempts(
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON attempts(user_id) WHERE status = 'active';
 """
 
+# Keyin qo'shilgan ustunlar: serverdagi eski bazaga ham ochilishda qo'shiladi
+COLUMNS = [
+    ("tests", "opens", "REAL"),        # soat oralig'i; eski testlarda NULL: oraliqsiz
+    ("tests", "closes", "REAL"),
+    ("tests", "announced", "INTEGER NOT NULL DEFAULT 0"),
+    ("attempts", "warned", "INTEGER NOT NULL DEFAULT 0"),
+]
+
 ATTEMPT = """SELECT a.*, t.title, t.key, t.minutes FROM attempts a
              JOIN tests t ON t.id = a.test_id """
 
@@ -54,6 +62,9 @@ class DB:
         self.con = sqlite3.connect(path, isolation_level=None)
         self.con.row_factory = sqlite3.Row
         self.con.executescript(SCHEMA)
+        for table, column, kind in COLUMNS:
+            if column not in {r["name"] for r in self.all(f"PRAGMA table_info({table})")}:
+                self.con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def one(self, sql, *args):
         return self.con.execute(sql, args).fetchone()
@@ -100,10 +111,10 @@ class DB:
         return self.con.execute("DELETE FROM blocked WHERE user_id=?", (user_id,)).rowcount == 1
 
     # --- testlar
-    def add_test(self, title, file_id, key, minutes):
+    def add_test(self, title, file_id, key, minutes, opens=None, closes=None):
         return self.con.execute(
-            "INSERT INTO tests(title,file_id,key,minutes) VALUES(?,?,?,?)",
-            (title, file_id, json.dumps(key), minutes),
+            "INSERT INTO tests(title,file_id,key,minutes,opens,closes) VALUES(?,?,?,?,?,?)",
+            (title, file_id, json.dumps(key), minutes, opens, closes),
         ).lastrowid
 
     def test(self, test_id):
@@ -112,15 +123,44 @@ class DB:
     def tests(self):
         return self.all("SELECT * FROM tests WHERE status!='deleted' ORDER BY id DESC")
 
-    def available_tests(self, user_id):
+    def available_tests(self, user_id, now):
+        """Ochiq va hali ochilmagan testlar; muddati o'tgani chiqmaydi."""
         return self.all(
-            """SELECT * FROM tests WHERE status='open' AND id NOT IN
+            """SELECT * FROM tests WHERE status='open' AND (closes IS NULL OR closes>?) AND id NOT IN
                (SELECT test_id FROM attempts WHERE user_id=?) ORDER BY id DESC""",
-            user_id,
+            now, user_id,
         )
 
-    def set_minutes(self, test_id, minutes):
-        self.con.execute("UPDATE tests SET minutes=? WHERE id=?", (minutes, test_id))
+    def set_window(self, test_id, opens, closes, minutes):
+        """Testni yangi vaqtga qo'yadi va ochadi. False: test o'chirilgan."""
+        return self.con.execute(
+            """UPDATE tests SET opens=?, closes=?, minutes=?, status='open', announced=0
+               WHERE id=? AND status!='deleted'""",
+            (opens, closes, minutes, test_id),
+        ).rowcount == 1
+
+    # --- jadval bo'yicha ishlar
+    def to_announce(self, now):
+        return self.all(
+            "SELECT * FROM tests WHERE status='open' AND announced=0 AND opens<=? AND closes>?", now, now
+        )
+
+    def set_announced(self, test_id):
+        self.con.execute("UPDATE tests SET announced=1 WHERE id=?", (test_id,))
+
+    def audience(self, test_id):
+        """Test ochilgani aytiladiganlar: bloklanmagan va uni hali ishlamaganlar."""
+        return [r["id"] for r in self.all(
+            """SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM blocked)
+               AND id NOT IN (SELECT user_id FROM attempts WHERE test_id=?) ORDER BY id""", test_id
+        )]
+
+    def to_close(self, now):
+        """Muddati tugagan testlar; hali ishlayotgan odam bo'lsa, u tugatguncha kutiladi."""
+        return self.all(
+            """SELECT * FROM tests WHERE status='open' AND closes<=?
+               AND id NOT IN (SELECT test_id FROM attempts WHERE status='active')""", now
+        )
 
     def set_status(self, test_id, status):
         self.con.execute("UPDATE tests SET status=? WHERE id=?", (status, test_id))
@@ -158,6 +198,16 @@ class DB:
 
     def overdue(self, now):
         return self.all(ATTEMPT + "WHERE a.status='active' AND a.deadline<=?", now)
+
+    def to_warn(self, now, before):
+        """Tugashiga `before` soniyadan kam qolganlar; umumiy vaqti shundan qisqa bo'lsa eslatilmaydi."""
+        return self.all(
+            ATTEMPT + """WHERE a.status='active' AND a.warned=0 AND a.deadline>? AND a.deadline<=?
+                         AND a.deadline-a.started>?""", now, now + before, before
+        )
+
+    def set_warned(self, attempt_id):
+        self.con.execute("UPDATE attempts SET warned=1 WHERE id=?", (attempt_id,))
 
     def save_answers(self, attempt_id, answers):
         self.con.execute(
