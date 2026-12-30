@@ -7,6 +7,16 @@ CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL
 );
+-- O'qishni tashlagan o'quvchilar: natijalari qoladi, botdan foydalana olmaydi
+CREATE TABLE IF NOT EXISTS blocked(
+    user_id INTEGER PRIMARY KEY REFERENCES users(id)
+);
+-- Admin tasdig'ini kutayotganlar; tasdiqlangach users'ga o'tadi
+CREATE TABLE IF NOT EXISTS pending(
+    user_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    telegram TEXT NOT NULL                    -- Telegram'dagi ismi va @username
+);
 CREATE TABLE IF NOT EXISTS tests(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -62,7 +72,32 @@ class DB:
         )
 
     def users(self):
-        return self.all("SELECT * FROM users ORDER BY name")
+        return self.all(
+            "SELECT *, id IN (SELECT user_id FROM blocked) AS blocked FROM users ORDER BY name, id"
+        )
+
+    def add_pending(self, user_id, name, telegram):
+        self.con.execute("INSERT OR REPLACE INTO pending VALUES(?,?,?)", (user_id, name, telegram))
+
+    def pending(self, user_id):
+        return self.one("SELECT * FROM pending WHERE user_id=?", user_id)
+
+    def all_pending(self):
+        return self.all("SELECT * FROM pending ORDER BY name, user_id")
+
+    def drop_pending(self, user_id):
+        self.con.execute("DELETE FROM pending WHERE user_id=?", (user_id,))
+
+    def is_blocked(self, user_id):
+        return self.one("SELECT 1 FROM blocked WHERE user_id=?", user_id) is not None
+
+    def block(self, user_id):
+        """False: avvaldan bloklangan."""
+        return self.con.execute("INSERT OR IGNORE INTO blocked VALUES(?)", (user_id,)).rowcount == 1
+
+    def unblock(self, user_id):
+        """False: bloklanmagan edi."""
+        return self.con.execute("DELETE FROM blocked WHERE user_id=?", (user_id,)).rowcount == 1
 
     # --- testlar
     def add_test(self, title, file_id, key, minutes):

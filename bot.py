@@ -6,7 +6,9 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 
@@ -18,7 +20,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, Message, ReplyKeyboardMarkup,
+    KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from dotenv import load_dotenv
 
@@ -33,6 +35,7 @@ MAX_KEY_SIZE = 20 * 1024 * 1024  # Telegram botlari uchun yuklab olish chegarasi
 
 BTN_TESTS = "📝 Testlar"
 RATING_TOP = 20
+USERS_PAGE = 30
 MEDALS = {1: "🥇 ", 2: "🥈 ", 3: "🥉 "}
 MENU = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=BTN_TESTS)]],
@@ -61,6 +64,9 @@ HOW_TO = (
     "Har xabardan keyin bot saqlangan javoblarni ko'rsatadi, ularni tekshirib oling."
 )
 HOW_TO_SHORT = "To'g'ri yozish: <code>1a 2b 3c</code> (avval raqam, keyin lotincha harf)."
+
+BLOCKED = "🚫 Ustoz siz uchun botni yopgan. Savol bo'lsa, ustozingizga murojaat qiling."
+WAITING = "🕓 So'rovingiz ustozga yuborilgan. Tasdiqlagach, bot sizga xabar beradi."
 
 log = logging.getLogger("bot")
 
@@ -125,10 +131,10 @@ async def ack(call: CallbackQuery, text=None, show_alert=False):
         log.warning("Tugmaga javob berilmadi: %s", e)
 
 
-async def notify(bot: Bot, user_id, text):
+async def notify(bot: Bot, user_id, text, reply_markup=None):
     for _ in range(3):
         try:
-            await bot.send_message(user_id, text)
+            await bot.send_message(user_id, text, reply_markup=reply_markup)
             return
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after)
@@ -392,15 +398,136 @@ async def send_delete_list(bot: Bot, chat, db: DB):
 @admin_menu.callback_query(F.data == "adm:users")
 async def admin_users(event: Message | CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     await leave_step(event, state)
-    users = db.users()
+    users, waiting = db.users(), db.all_pending()
+    if waiting:
+        await bot.send_message(
+            event.from_user.id, f"🕓 Tasdiqlashingizni kutayotganlar: {len(waiting)}",
+            reply_markup=keyboard(*[[(f"🕓 {p['name']}", f"adm:p:{p['user_id']}")] for p in waiting[:90]]),
+        )
     if not users:
         return await bot.send_message(event.from_user.id, "Hali hech kim ro'yxatdan o'tmagan.")
     await bot.send_document(
         event.from_user.id,
-        csv_file("oquvchilar.csv", ["Ism familiya", "Telegram ID"],
-                 [(u["name"], u["id"]) for u in users]),
-        caption=f"👥 Ro'yxatdan o'tganlar: {len(users)}",
+        csv_file("oquvchilar.csv", ["Ism familiya", "Telegram ID", "Holat"],
+                 [(u["name"], u["id"], "bloklangan" if u["blocked"] else "faol") for u in users]),
+        caption=f"👥 Ro'yxatdan o'tganlar: {len(users)}\n🚫 Bloklangan: {sum(u['blocked'] for u in users)}",
+        reply_markup=keyboard([("🚫 Bloklash / blokdan chiqarish", "adm:ul:0")]),
     )
+
+
+def telegram_name(who):
+    return who.full_name + (f" (@{who.username})" if who.username else "")
+
+
+def same_person(a, b):
+    """Harf xatosi yoki ism-familiya o'rni almashgani ham o'xshash hisoblanadi."""
+    a, b = (" ".join(sorted(name.casefold().split())) for name in (a, b))
+    return SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
+def request_card(db: DB, request):
+    """Yangi o'quvchi so'rovi: matn va tugmalar."""
+    text = (f"🆕 <b>Yangi o'quvchi</b>\nIsmi: <b>{escape(request['name'])}</b>\n"
+            f"Telegram: {escape(request['telegram'])}\n\nQabul qilinsinmi?")
+    similar = [u for u in db.users() if same_person(u["name"], request["name"])]
+    if similar:
+        text += "\n\n⚠️ Shunga o'xshash ism ro'yxatda bor:\n" + "\n".join(
+            f"{'🚫 bloklangan' if u['blocked'] else '🟢 faol'}: {escape(u['name'])}"
+            for u in sorted(similar, key=lambda u: -u["blocked"])[:5])
+    i = request["user_id"]
+    return text, keyboard([("✅ Qabul qilish", f"adm:pok:{i}"), ("❌ Rad etish", f"adm:pno:{i}")])
+
+
+@admin.callback_query(F.data.regexp(r"^adm:(p|pok|pno):\d{1,15}$"))
+async def request_action(call: CallbackQuery, db: DB, bot: Bot):
+    await ack(call)
+    _, action, raw_id = call.data.split(":")
+    chat, request = call.from_user.id, db.pending(int(raw_id))
+    if not request:
+        return await bot.send_message(chat, "Bu so'rov allaqachon ko'rib chiqilgan.")
+    user_id, name = request["user_id"], escape(request["name"])
+    if action == "p":
+        text, buttons = request_card(db, request)
+        await bot.send_message(chat, text, reply_markup=buttons)
+    elif action == "pok":
+        db.save_user(user_id, request["name"])
+        db.drop_pending(user_id)
+        await bot.send_message(chat, f"✅ <b>{name}</b> qabul qilindi.")
+        await notify(bot, user_id, f"✅ Ustoz sizni qabul qildi, {name}!\n"
+                                   f"Boshlash uchun «{BTN_TESTS}» ni bosing.", MENU)
+    else:
+        db.drop_pending(user_id)
+        await bot.send_message(chat, f"❌ <b>{name}</b> rad etildi.")
+        await notify(bot, user_id, "❌ Ustoz so'rovingizni rad etdi.\n"
+                                   "Ismingizni xato yozgan bo'lsangiz, /start orqali qayta yuboring.")
+
+
+@admin.callback_query(F.data.regexp(r"^adm:ul:\d{1,6}$"))
+async def users_page(call: CallbackQuery, db: DB, bot: Bot):
+    await ack(call)
+    users = db.users()
+    if not users:
+        return await bot.send_message(call.from_user.id, "Hali hech kim ro'yxatdan o'tmagan.")
+    pages = (len(users) - 1) // USERS_PAGE + 1
+    page = min(int(call.data.split(":")[2]), pages - 1)
+    same = Counter(u["name"] for u in users)  # ismdoshlar ID oxiri bilan ajratiladi
+    rows = [[(f"{'🚫' if u['blocked'] else '🟢'} {u['name']}"
+              + (f" · ID …{str(u['id'])[-4:]}" if same[u["name"]] > 1 else ""), f"adm:u:{u['id']}")]
+            for u in users[page * USERS_PAGE:(page + 1) * USERS_PAGE]]
+    nav = [("⬅️ Oldingi", f"adm:ul:{page - 1}")] if page else []
+    if page + 1 < pages:
+        nav.append(("Keyingi ➡️", f"adm:ul:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    await bot.send_message(
+        call.from_user.id,
+        f"O'quvchini tanlang ({page + 1}/{pages}-sahifa).\n🟢 faol, 🚫 bloklangan",
+        reply_markup=keyboard(*rows),
+    )
+
+
+@admin.callback_query(F.data.regexp(r"^adm:(u|ublock|uopen):\d{1,15}$"))
+async def user_action(call: CallbackQuery, db: DB, bot: Bot):
+    await ack(call)
+    _, action, raw_id = call.data.split(":")
+    chat, user = call.from_user.id, db.user(int(raw_id))
+    if not user:
+        return await bot.send_message(chat, "O'quvchi topilmadi.")
+    user_id, name = user["id"], escape(user["name"])
+    back = ("👥 Ro'yxatga qaytish", "adm:ul:0")
+
+    if action == "u":
+        try:
+            telegram = escape(telegram_name(await bot.get_chat(user_id)))
+        except TelegramAPIError as e:
+            log.warning("Telegram ismi olinmadi (%s): %s", user_id, e)
+            telegram = "noma'lum"
+        about = f"Telegram: {telegram}\nID: <code>{user_id}</code>\n\n"
+        if db.is_blocked(user_id):
+            text = f"🚫 <b>{name}</b> bloklangan\n{about}Blokdan chiqarilsinmi?"
+            button = ("🟢 Ha, blokdan chiqarish", f"adm:uopen:{user_id}")
+        else:
+            text = (f"🟢 <b>{name}</b>\n{about}Bloklansinmi? U botdan foydalana olmaydi. Natijalari saqlanib qoladi, "
+                    "keyin blokdan chiqarish mumkin.")
+            if db.active(user_id):
+                text += "\n⚠️ U hozir test ishlayapti! Testi to'xtatilib, yuborgan javoblari tekshiriladi."
+            button = ("🚫 Ha, bloklash", f"adm:ublock:{user_id}")
+        await bot.send_message(chat, text, reply_markup=keyboard([button], [back]))
+    elif action == "ublock":
+        changed = db.block(user_id)
+        attempt, now = db.active(user_id), time.time()
+        if attempt:
+            db.finish(attempt["id"], "expired", min(now, attempt["deadline"]), grade(attempt))
+        await bot.send_message(chat, f"🚫 <b>{name}</b> bloklandi.", reply_markup=keyboard([back]))
+        if attempt:
+            await send_closed(bot, attempt, "⏹ <b>Ustoz testingizni to'xtatdi.</b>")
+        if changed:
+            await notify(bot, user_id, BLOCKED)
+    else:
+        changed = db.unblock(user_id)
+        await bot.send_message(chat, f"🟢 <b>{name}</b> blokdan chiqarildi.", reply_markup=keyboard([back]))
+        if changed:
+            await notify(bot, user_id, "🟢 Ustoz sizga botni qayta ochdi. Boshlash: /start")
 
 
 @admin_menu.message(F.text == BTN_RATING)
@@ -545,6 +672,25 @@ async def admin_stale(call: CallbackQuery):
     await ack(call, "Bu tugma ishlamaydi. Panel: /admin", show_alert=True)
 
 
+# ---------------------------------------------------------------- bloklanganlar
+blocked = Router()  # o'quvchi routerlaridan oldin turadi: /start va eski tugmalar ham ishlamaydi
+
+
+async def is_blocked(event: Message | CallbackQuery, db: DB):
+    return db.is_blocked(event.from_user.id)
+
+
+@blocked.message()
+@blocked.edited_message()
+async def blocked_message(message: Message):
+    await message.answer(BLOCKED, reply_markup=ReplyKeyboardRemove())
+
+
+@blocked.callback_query()
+async def blocked_button(call: CallbackQuery):
+    await ack(call, BLOCKED, show_alert=True)
+
+
 # ---------------------------------------------------------------- o'quvchi
 student = Router()
 
@@ -554,6 +700,8 @@ async def start(message: Message, state: FSMContext, db: DB):
     user = db.user(message.from_user.id)
     if user:
         return await message.answer(f"Salom, {escape(user['name'])}!", reply_markup=MENU)
+    if db.pending(message.from_user.id):
+        return await message.answer(WAITING)
     await state.set_state(Register.name)
     await message.answer(
         "🧬 Biologiya test botiga xush kelibsiz!\n\n"
@@ -576,7 +724,7 @@ async def register(message: Message, state: FSMContext):
 
 
 @student.callback_query(F.data.in_({"reg:ok", "reg:edit"}))
-async def confirm_name(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
+async def confirm_name(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot, admin_ids: set[int]):
     if await state.get_state() != Register.confirm.state:
         return await ack(call, "Bu tugma eskirgan. /start yuboring.", show_alert=True)
     await ack(call)
@@ -584,11 +732,13 @@ async def confirm_name(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot)
         await state.set_state(Register.name)
         return await bot.send_message(call.from_user.id, "Ism va familiyangizni qayta yozing:")
     name = (await state.get_data())["name"]
-    db.save_user(call.from_user.id, name)
+    user = call.from_user
+    db.add_pending(user.id, name, telegram_name(user))
     await state.clear()
-    await bot.send_message(
-        call.from_user.id, f"✅ Ro'yxatdan o'tdingiz, {escape(name)}!", reply_markup=MENU
-    )
+    await notify(bot, user.id, f"Rahmat, {escape(name)}!\n{WAITING}")
+    text, buttons = request_card(db, db.pending(user.id))
+    for admin_id in admin_ids:
+        await notify(bot, admin_id, text, buttons)
 
 
 async def not_registered(message: Message, db: DB):
@@ -597,8 +747,9 @@ async def not_registered(message: Message, db: DB):
 
 
 @student.message(not_registered)
-async def unregistered(message: Message):
-    await message.answer("Avval ro'yxatdan o'ting: /start")
+async def unregistered(message: Message, db: DB):
+    waiting = db.pending(message.from_user.id)
+    await message.answer(WAITING if waiting else "Avval ro'yxatdan o'ting: /start")
 
 
 @student.message(F.text == BTN_TESTS)
@@ -754,18 +905,20 @@ async def on_error(event: ErrorEvent, bot: Bot):
 
 # ---------------------------------------------------------------- ishga tushirish
 def build_dispatcher(db: DB, admin_ids: set[int]) -> Dispatcher:
-    dp = Dispatcher(db=db)
+    dp = Dispatcher(db=db, admin_ids=admin_ids)
     for router in (admin_menu, admin):
         router.message.filter(F.from_user.id.in_(admin_ids))
         router.callback_query.filter(F.from_user.id.in_(admin_ids))
     # O'quvchining /start buyrug'i har qanday holatda ishlashi uchun alohida routerda
     entry = Router()
-    for router in (admin_menu, admin, entry, student):
+    for observer in (blocked.message, blocked.edited_message, blocked.callback_query):
+        observer.filter(is_blocked)
+    for router in (admin_menu, admin, blocked, entry, student):
         router.message.filter(F.chat.type == "private")
         router.edited_message.filter(F.chat.type == "private")
     entry.message.register(start, CommandStart())
     dp.errors.register(on_error)
-    dp.include_routers(admin_menu, admin, entry, student)
+    dp.include_routers(admin_menu, admin, blocked, entry, student)
     return dp
 
 

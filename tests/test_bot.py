@@ -13,7 +13,7 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import AnswerCallbackQuery, GetFile, SendDocument, SendMessage
+from aiogram.methods import AnswerCallbackQuery, GetChat, GetFile, SendDocument, SendMessage
 from aiogram.types import CallbackQuery, Chat, Document, File, Message, Update, User
 
 import bot as app
@@ -115,6 +115,10 @@ class FakeSession(BaseSession):
         self.sent.append(method)
         if isinstance(method, GetFile):
             return File(file_id="k", file_unique_id="k", file_path="k.pdf")
+        if isinstance(method, GetChat):
+            if self.stale:
+                raise TelegramBadRequest(method=method, message="chat not found")
+            return Chat(id=method.chat_id, type="private", first_name="<Tg>", username=f"user{method.chat_id}")
         if isinstance(method, SendDocument) and self.fail_docs:
             raise RuntimeError("tarmoq")
         if isinstance(method, AnswerCallbackQuery):
@@ -174,6 +178,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.say(uid, "/start")
         await self.say(uid, name)
         await self.tap(uid, "reg:ok")
+        await self.tap(ADMIN, f"adm:pok:{uid}")
 
     async def test_full_flow(self):
         await self.create_test()
@@ -185,6 +190,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.tap(ALI, "reg:edit")
         await self.say(ALI, "ali g'aniyev")
         await self.tap(ALI, "reg:ok")
+        self.assertIsNone(self.db.user(ALI))  # admin tasdiqlamaguncha qabul qilinmaydi
+        await self.tap(ADMIN, f"adm:pok:{ALI}")
         self.assertEqual(self.db.user(ALI)["name"], "Ali G'aniyev")
         await self.tap(ALI, "test:1")
         self.assertIn("Vaqt boshlandi", await self.tap(ALI, "go:1"))
@@ -332,6 +339,108 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Jami: 1", text)
         self.assertIsNone(self.db.test(1))
         self.assertIn("test yo'q", await self.tap(ADMIN, "adm:delyes:2"))
+
+    async def test_admin_approves_users(self):
+        await self.create_test()
+
+        async def request(uid, name):
+            await self.say(uid, "/start")
+            await self.say(uid, name)
+            await self.tap(uid, "reg:ok")
+            return {m.chat_id: m for m in SESSION.sent if isinstance(m, SendMessage)}
+
+        got = await request(ALI, "Ali Valiyev")
+        self.assertIn("Ali Valiyev", got[ADMIN].text)
+        self.assertNotIn("⚠️", got[ADMIN].text)
+        self.assertEqual([b.callback_data for b in got[ADMIN].reply_markup.inline_keyboard[0]],
+                         [f"adm:pok:{ALI}", f"adm:pno:{ALI}"])
+        # kutayotgan o'quvchi hech narsa qila olmaydi, o'zini tasdiqlay ham olmaydi
+        for text in ("/start", app.BTN_TESTS, "1a"):
+            self.assertEqual(await self.say(ALI, text), app.WAITING)
+        for data in ("go:1", f"adm:pok:{ALI}", "reg:ok"):
+            await self.tap(ALI, data)
+        self.assertIsNone(self.db.user(ALI))
+        self.assertIsNone(self.db.last(ALI))
+        # hali hech kim qabul qilinmagan bo'lsa ham ro'yxatda ko'rinadi
+        self.assertIn("kutayotganlar: 1", await self.say(ADMIN, app.BTN_USERS))
+        self.assertIn("Qabul qilinsinmi", await self.tap(ADMIN, f"adm:p:{ALI}"))
+        # rad etilgan qayta so'rov yubora oladi
+        self.assertIn("rad etdi", await self.tap(ADMIN, f"adm:pno:{ALI}"))
+        self.assertIn("allaqachon", await self.tap(ADMIN, f"adm:pok:{ALI}"))
+        self.assertIsNone(self.db.user(ALI))
+        await request(ALI, "Ali Valiyev")
+        self.assertIn("qabul qildi", await self.tap(ADMIN, f"adm:pok:{ALI}"))
+        self.assertIn("Testni tanlang", await self.say(ALI, app.BTN_TESTS))
+        self.assertEqual(self.db.all_pending(), [])
+        # bloklangan odam boshqa akkauntdan kirsa, admin ogohlantiriladi
+        await self.tap(ADMIN, f"adm:ublock:{ALI}")
+        self.assertIn("🚫 bloklangan: Ali Valiyev", (await request(VALI, "Valiyev Ali"))[ADMIN].text)
+        self.assertNotIn("⚠️", (await request(4, "Olim Karimov"))[ADMIN].text)
+
+    async def test_block_user(self):
+        await self.create_test()
+        await self.join(ALI, "Ali Valiyev")
+        await self.join(VALI, "Vali Aliyev")
+        await self.tap(ALI, "go:1")
+        await self.say(ALI, "1a 2b")
+        await self.tap(VALI, f"adm:ublock:{ALI}")  # o'quvchi bloklay olmaydi
+        self.assertFalse(self.db.is_blocked(ALI))
+        self.assertIn("test ishlayapti", await self.tap(ADMIN, f"adm:u:{ALI}"))
+        self.assertFalse(self.db.is_blocked(ALI))  # tasdiqsiz bloklanmaydi
+        await self.tap(ADMIN, f"adm:ublock:{ALI}")
+        got = [m.text for m in SESSION.sent if isinstance(m, SendMessage) and m.chat_id == ALI]
+        self.assertEqual(len(got), 2)
+        self.assertIn("To'g'ri: <b>2</b>", got[0])
+        self.assertEqual(got[1], app.BLOCKED)
+        self.assertEqual((self.db.active(ALI), self.db.last(ALI)["score"]), (None, 2))
+        # hech narsa ishlamaydi, qayta ro'yxatdan o'tib ham bo'lmaydi
+        self.db.add_test("Ikkinchi", "F", {1: "A"}, 30)
+        for text in ("/start", app.BTN_TESTS, "1a", "Boshqa Ismov"):
+            self.assertEqual(await self.say(ALI, text), app.BLOCKED)
+        for data in ("test:2", "go:2", "reg:ok", "end:1"):
+            self.assertEqual(await self.tap(ALI, data), app.BLOCKED)
+        self.assertIsNone(self.db.active(ALI))
+        self.assertIn("Testni tanlang", await self.say(VALI, app.BTN_TESTS))  # boshqalarga ta'sir qilmaydi
+        self.assertIn("Ali Valiyev", await self.tap(ADMIN, "adm:res:1"))  # natijasi qoladi
+        await self.say(ADMIN, app.BTN_USERS)
+        self.assertIn("Ali Valiyev;2;bloklangan", SESSION.sent[-1].document.data.decode("utf-8-sig"))
+        self.assertIn("Blokdan chiqarilsinmi", await self.tap(ADMIN, f"adm:u:{ALI}"))
+        await self.tap(ADMIN, f"adm:uopen:{ALI}")
+        self.assertIn("Salom, Ali", await self.say(ALI, "/start"))
+        await self.tap(ALI, "go:2")
+        self.assertIsNotNone(self.db.active(ALI))
+
+    async def test_same_names(self):
+        await self.create_test()
+        a, b, c = 111112222, 111113333, 111114444
+        for uid, name in ((a, "Ali Valiyev"), (b, "Ali Valiyev"), (c, "Olim Karimov")):
+            await self.join(uid, name)
+        await self.tap(ADMIN, "adm:ul:0")
+        labels = [r[0].text for r in SESSION.sent[-1].reply_markup.inline_keyboard]
+        self.assertEqual(labels, ["🟢 Ali Valiyev · ID …2222", "🟢 Ali Valiyev · ID …3333", "🟢 Olim Karimov"])
+        self.assertIn(f"&lt;Tg&gt; (@user{b})", await self.tap(ADMIN, f"adm:u:{b}"))
+        SESSION.stale = True  # Telegram ismi olinmasa ham bloklash ishlaydi
+        self.assertIn("noma'lum", await self.tap(ADMIN, f"adm:u:{b}"))
+        SESSION.stale = False
+        # biri bloklansa, ismdoshiga ta'sir qilmaydi
+        await self.tap(ADMIN, f"adm:ublock:{b}")
+        self.assertEqual(await self.say(b, app.BTN_TESTS), app.BLOCKED)
+        self.assertIn("Testni tanlang", await self.say(a, app.BTN_TESTS))
+        await self.tap(a, "go:1")
+        self.assertIsNotNone(self.db.active(a))
+
+    async def test_block_list_pages(self):
+        for uid in range(10, 75):
+            self.db.save_user(uid, "Oquvchi Bir")
+        seen = []
+        for page, nav in ((0, 1), (1, 2), (2, 1)):
+            await self.tap(ADMIN, f"adm:ul:{page}")
+            data = [b.callback_data for r in SESSION.sent[-1].reply_markup.inline_keyboard for b in r]
+            self.assertEqual(sum(d.startswith("adm:ul:") for d in data), nav)
+            seen += [d for d in data if d.startswith("adm:u:")]
+        self.assertEqual(len(set(seen)), 65)
+        self.assertEqual(len(seen), 65)
+        self.assertIn("3/3", await self.tap(ADMIN, "adm:ul:99"))
 
     async def test_admin_stops_early(self):
         await self.create_test()

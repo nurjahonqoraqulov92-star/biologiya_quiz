@@ -27,6 +27,10 @@ Kodni yangilash: `railway up`. Baza Volume'da (`/data/bot.db`) saqlanib qoladi.
 Admin test yechmaydi, unga faqat admin panel ko'rinadi.
 - **Yangi test**: nom → savollar PDF → kalit PDF → vaqt (daqiqa) → tasdiqlash.
 - **Natijalar** → test: natijalar (Excel ochadigan CSV), vaqtni o'zgartirish, yopish, o'chirish.
+- **Yangi o'quvchi**: ro'yxatdan o'tgach adminga so'rov keladi (Qabul qilish / Rad etish). Qabul qilinmaguncha
+  testlar ochilmaydi. Kutayotganlar **O'quvchilar** bo'limida ham ko'rinadi.
+- **O'quvchilar** → **Bloklash / blokdan chiqarish**: o'qishni tashlagan o'quvchi botdan foydalana olmaydi,
+  natijalari saqlanib qoladi.
 - **Testni o'chirish**: ro'yxatdan keraksiz testni tanlab, tasdiqlab o'chirish.
 - **Hozir yakunlash**: testni yopadi, ishlayotganlarning javobini darhol tekshirib, natijasini yuboradi.
 - **Reyting** (faqat adminga ko'rinadi): barcha testlardagi to'g'ri javoblar yig'indisi, eng yuqori 20 kishi va
@@ -37,7 +41,7 @@ Kalit PDF ichida matn bo'lishi kerak (skaner/rasm emas): `1-A 2-B 3-C`, yoki jad
 O'qilmasa, kalitni matn qilib yuborish mumkin. Variantlar: A–E.
 
 ## O'quvchi: `/start`
-Ism familiya (xato yozilgani qabul qilinmaydi) → tasdiqlash → test tanlash → Boshlash (PDF keladi, vaqt ketadi) → javoblar: `1a 2b 3c` yoki hammasi birdan `abc`.
+Ism familiya (xato yozilgani qabul qilinmaydi) → tasdiqlash → admin qabul qilishi → test tanlash → Boshlash (PDF keladi, vaqt ketadi) → javoblar: `1a 2b 3c` yoki hammasi birdan `abc`.
 Savollar PDF'i himoyalangan holda yuboriladi: Telegram uni uzatish va saqlashga yo'l qo'ymaydi.
 Vaqt tugasa bot xabar beradi, yangi javob olmaydi va vaqtida yuborilganlarini tekshiradi.
 Test yakunlangach o'quvchi nechta to'g'ri, noto'g'ri va javobsiz ekanini ko'radi.
