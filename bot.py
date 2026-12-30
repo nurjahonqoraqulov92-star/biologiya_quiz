@@ -176,11 +176,20 @@ def grade(attempt):
 
 def summary(attempt):
     """O'quvchining o'z natijasi. Faqat test yopilgach yuboriladi, aks holda javobni tanlab topish mumkin."""
-    total, given, score = len(load(attempt["key"])), len(load(attempt["answers"])), grade(attempt)
+    key, answers = load(attempt["key"]), load(attempt["answers"])
+    total, given, score = len(key), len(answers), grade(attempt)
+    # To'g'ri javob aytilmaydi: boshqalar hali shu testni ishlayotgan bo'lishi mumkin
+    wrong = [f"{n}-{answers[n]}" for n in sorted(key) if n in answers and answers[n] != key[n]]
+    empty = [str(n) for n in sorted(key) if n not in answers]
+    details = ""
+    if wrong:
+        details += "\n\n❌ <b>Xato javoblar</b> (savol raqami va siz bergan javob):\n" + ", ".join(wrong)
+    if empty:
+        details += "\n\n➖ <b>Javobsiz savollar:</b>\n" + ", ".join(empty)
     return (
         f"📊 <b>{escape(attempt['title'])}</b>\n"
         f"✅ To'g'ri: <b>{score}</b>\n❌ Noto'g'ri: <b>{given - score}</b>\n"
-        f"➖ Javobsiz: <b>{total - given}</b>\n\nJami savollar: {total}"
+        f"➖ Javobsiz: <b>{total - given}</b>\n\nJami savollar: {total}{details}"
     )
 
 

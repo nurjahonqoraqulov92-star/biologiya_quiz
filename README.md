@@ -47,7 +47,8 @@ O'qilmasa, kalitni matn qilib yuborish mumkin. Variantlar: A–E.
 Ism familiya (xato yozilgani qabul qilinmaydi) → tasdiqlash → admin qabul qilishi → test tanlash → Boshlash (PDF keladi, vaqt ketadi) → javoblar: `1a 2b 3c` yoki hammasi birdan `abc`.
 Savollar PDF'i himoyalangan holda yuboriladi: Telegram uni uzatish va saqlashga yo'l qo'ymaydi.
 Vaqt tugasa bot xabar beradi, yangi javob olmaydi va vaqtida yuborilganlarini tekshiradi.
-Test yakunlangach o'quvchi nechta to'g'ri, noto'g'ri va javobsiz ekanini ko'radi.
+Test yakunlangach o'quvchi nechta to'g'ri, noto'g'ri va javobsiz ekanini hamda xato javoblari va javobsiz savollar raqamini ko'radi
+(to'g'ri javobning o'zi aytilmaydi).
 Boshqalarning natijalari va reytingni faqat admin ko'radi.
 
 Ma'lumotlar `bot.db` faylida. Testlar: `python -m unittest discover tests`

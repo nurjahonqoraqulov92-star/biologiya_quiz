@@ -267,6 +267,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         text = await self.tap(ALI, "end:1")
         self.assertIn("yakunlandi", text)
         self.assertIn("To'g'ri: <b>2</b>\n❌ Noto'g'ri: <b>1</b>\n➖ Javobsiz: <b>0</b>", text)
+        self.assertIn("(savol raqami va siz bergan javob):\n2-C", text)
+        self.assertNotIn("2-B", text)  # to'g'ri javob aytilmaydi
+        self.assertNotIn("Javobsiz savollar", text)
         self.assertEqual(self.db.last(ALI)["score"], 2)
         await self.tap(ALI, "go:1")  # qayta ishlash mumkin emas
         self.assertIsNone(self.db.active(ALI))
@@ -606,6 +609,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         got = {m.chat_id: m.text for m in SESSION.sent if isinstance(m, SendMessage) and m.chat_id != ADMIN}
         self.assertEqual(set(got), {ALI, VALI})
         self.assertIn("To'g'ri: <b>2</b>\n❌ Noto'g'ri: <b>0</b>\n➖ Javobsiz: <b>1</b>", got[ALI])
+        self.assertIn("<b>Javobsiz savollar:</b>\n3", got[ALI])
         self.assertIn("javob yubormadingiz", got[VALI])
         self.assertEqual((self.db.last(ALI)["score"], self.db.last(VALI)["score"]), (2, 0))
         self.assertLess(self.db.last(ALI)["ended"] - self.db.last(ALI)["started"], 60)
@@ -659,6 +663,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             empty = final.count(None)
             self.assertIn(f"To'g'ri: <b>{want}</b>\n❌ Noto'g'ri: <b>{total - want - empty}</b>\n"
                           f"➖ Javobsiz: <b>{empty}</b>", text)
+            wrong = [f"{i + 1}-{final[i]}" for i in range(total) if final[i] and final[i] != key[i]]
+            self.assertEqual("Xato javoblar" in text, bool(wrong))
+            self.assertIn(", ".join(wrong), text)
+            self.assertIn(", ".join(str(i + 1) for i in range(total) if final[i] is None), text)
+            self.assertLess(len(text), 4096)  # Telegram xabar chegarasi
 
     async def test_stale_buttons(self):
         await self.create_test()
