@@ -20,7 +20,10 @@ from aiogram.methods import AnswerCallbackQuery, GetChat, GetFile, SendDocument,
 from aiogram.types import CallbackQuery, Chat, Document, File, Message, Update, User
 
 import bot as app
-from answers import AnswerError, parse_answers, parse_key, parse_typed, pdf_text
+from answers import (
+    AnswerError, alternatives, is_correct, looks_like_key, parse_answers, parse_key, parse_student, parse_typed, pdf_text,
+    ranges, read_key,
+)
 from db import DB
 from names import BadName, clean_name
 
@@ -85,6 +88,60 @@ class Parsing(unittest.TestCase):
     def test_pdf(self):
         self.assertEqual(parse_key(pdf_text(make_pdf("Kalit", "1-A 2-B", "3-C"))),
                          {1: "A", 2: "B", 3: "C"})
+
+
+class Mixed(unittest.TestCase):
+    KEY = {1: "A", 2: "B", 3: "mitoxondriya / mitoxondriyalar", 4: "46"}
+
+    def test_key(self):
+        for text in ("1-A 2-B\n3-mitoxondriya/mitoxondriyalar\n4-46", "1a 2b\n3) mitoxondriya / mitoxondriyalar\n4) 46",
+                     "1-A 2-B 3-mitoxondriya/mitoxondriyalar 4-46", "1a2b\n3. mitoxondriya/ mitoxondriyalar;4: 46",
+                     "4-46\n1-а\n2-в\n3 mitoxondriya/mitoxondriyalar"):
+            self.assertEqual(read_key(text, True), (self.KEY, []), text)
+        for text in ("Biologiya 5-sinf\nJavoblar kaliti\n1-A 2-B\n3-mitoxondriya/mitoxondriyalar\n4-46",
+                     "5-sinf\n1. A\n2. B\n3. mitoxondriya / mitoxondriyalar\n4. 46",
+                     "Javoblar: 1-A 3-mitoxondriya/mitoxondriyalar\n2-B 4-46"):
+            self.assertEqual(read_key(text, False), (self.KEY, []), text)
+        self.assertEqual(read_key("1-A 2-B\nYopiq test\n3-yadro", False), ({1: "A", 2: "B", 3: "yadro"}, ["Yopiq test"]))
+        # faqat variantli kalitga begona qator ta'sir qilmaydi
+        self.assertEqual(read_key("5-sinf\n1-A 2-B 3-C", False)[0], {1: "A", 2: "B", 3: "C"})
+        self.assertEqual(read_key("1-A 2-B 3-C\n2-dekabr", False), ({1: "A", 2: "B", 3: "C"}, ["2-dekabr"]))
+        self.assertEqual(read_key("1-a/b 2-3/4 3-3 / 4", True)[0], {1: "A / B", 2: "3/4", 3: "3 / 4"})
+        self.assertEqual(read_key("1-daqiqada 60-80 marta\n2-yadro", True)[0], {1: "daqiqada 60-80 marta", 2: "yadro"})
+        for text, typed in (("1-A\n3-yadro", True), ("1-A\n3-yadro", False), ("1-A 2-B\n1-yadro\n4-x", False), ("salom", True),
+                            ("1a 2x", True), ("1-A\n2-/", True), ("1-A\nyadro", True), ("1-A\n2-" + "x" * 101, True),
+                            ("1. Hujayra nima\nA) x B) y\n2. Yadro nima\nA) x B) y", False)):
+            with self.assertRaises(AnswerError, msg=text):
+                read_key(text, typed)
+
+    def test_question_file_is_not_a_key(self):
+        self.assertTrue(looks_like_key("1-A 2-B\n3-yadro\n4-46"))
+        self.assertTrue(looks_like_key("1-A 2-B 3-C"))
+        for text in ("1. Hujayra nima\nA) x B) y\n2. Yadro nima\nA) x B) y",
+                     "1. Energiya ishlab chiqaruvchi organoid nomini yozing\n2. Odamda nechta xromosoma bor?"):
+            self.assertFalse(looks_like_key(text), text)
+
+    def test_student(self):
+        for text, want in (("1a 2b\n3-Mitoxondriya\n4-46", {1: "A", 2: "B", 3: "Mitoxondriya", 4: "46"}),
+                           ("1a 3-ichki membrana 4-46", {1: "A", 3: "ichki membrana", 4: "46"}),
+                           ("3 yadro", {3: "yadro"}), ("4-46 ta", {4: "46 ta"}), ("ab", {1: "A", 2: "B"}),
+                           ("3-b", {3: "B"}), ("4) 3.5", {4: "3.5"}), ("3-B vitamini", {3: "B vitamini"})):
+            self.assertEqual(parse_student(text, self.KEY), want, text)
+        for text in ("mitoxondriya", "abcd", "a", "1-yadro", "5-yadro", "3-x\n3-y", "3-", "1a\nyadro", "3-" + "x" * 101,
+                     "", "0-x", "46"):
+            with self.assertRaises(AnswerError, msg=text):
+                parse_student(text, self.KEY)
+
+    def test_compare(self):
+        for key, given in (("mitoxondriya", " MITOXONDRIYA. "), ("o'simlik", "Oʻsimlik"), ("2n=46", "2n = 46"),
+                           ("3.5", "3,5"), ("A / B", "B"), ("yadro / nukleus", "Nukleus"), ("ichki membrana", "ichki  membrana"),
+                           ("3/4", "3 / 4"), ("yadro", "yаdrо")):
+            self.assertTrue(is_correct(key, given), (key, given))
+        for key, given in (("yadro / nukleus", "yadro / nukleus"), ("46", "4"), ("46", None), ("3/4", "3"), ("A", "B"),
+                           ("10²", "102"), ("yadro", "yadrocha")):
+            self.assertFalse(is_correct(key, given), (key, given))
+        self.assertEqual(alternatives("a/ /b,"), ["a", "b"])
+        self.assertEqual(ranges([1, 2, 3, 5, 7, 8]), "1–3, 5, 7–8")
 
 
 class Names(unittest.TestCase):
@@ -535,6 +592,47 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ertaga 19:00", await self.say(ADMIN, "120"))
         with clock_at(at(19, days=1)):
             self.assertEqual([uid for uid, _ in await self.run_tick()], [4])  # ishlaganlarga aytilmaydi
+
+    async def test_mixed_test(self):
+        await self.tap(ADMIN, "adm:new")
+        await self.say(ADMIN, "Aralash")
+        self.assertIn("kaliti", await self.say(ADMIN, pdf=make_pdf("1-A 2-B", "3-yadro", "4-46")))  # kalit savol o'rniga
+        self.assertIn("38-yadro / nukleus", await self.say(ADMIN, pdf=make_pdf("savollar")))
+        text = await self.say(ADMIN, pdf=make_pdf("Javoblar", "1-A 2-B", "Yopiq test", "3-yadro/<nukleus>", "4-46"))
+        self.assertIn("4 ta javob o'qildi (🔤 2 variantli, 📝 2 yoziladigan)", text)
+        self.assertIn("1-A  2-B\n3-yadro / &lt;nukleus&gt;\n4-46", text)
+        self.assertIn("hisobga olinmadi:</b>\nYopiq test", text)
+        now = time.time()
+        await self.say(ADMIN, f"{app.hour(now - 3600)}-{app.hour(now + 7200)}")
+        await self.say(ADMIN, "30")
+        await self.tap(ADMIN, "adm:save")
+        await self.join(ALI, "Ali Valiyev")
+        self.assertIn("📝 3–4: javobini yozing", await self.tap(ALI, "test:1"))
+        await self.tap(ALI, "go:1")
+        self.assertIn("variantli, faqat A", await self.say(ALI, "1-yadro"))
+        self.assertIn("(3/4)", await self.say(ALI, "1a 2c\n3-<Nukleus>"))
+        self.assertIn("3-&lt;Nukleus&gt;", SESSION.sent[-1].text)
+        self.assertIn("O'zgartirildi: 3: &lt;Nukleus&gt; → YADRO", await self.say(ALI, "3-YADRO\n4-48 ta"))
+        text = await self.tap(ALI, "end:1")
+        self.assertIn("To'g'ri: <b>2</b>\n❌ Noto'g'ri: <b>2</b>", text)
+        self.assertIn("bergan javob):\n2-C\n4-48 ta", text)
+        self.assertNotIn("46", text)  # to'g'ri javob aytilmaydi
+        self.assertIn("2/4", await self.tap(ADMIN, "adm:res:1"))
+        self.assertIn("4-46", await self.tap(ADMIN, "adm:t:1"))
+
+    async def test_long_written_answers_fit_into_message(self):
+        key = {n: "x" * 90 for n in range(1, 301)}
+        test = self.db.add_test("T", "F", key, 30)
+        await self.join(ALI, "Ali Valiyev")
+        await self.tap(ALI, f"go:{test}")
+        for start in range(1, 301, 30):
+            text = await self.say(ALI, "\n".join(f"{n}-{'&' * 90}" for n in range(start, start + 30)))
+            self.assertIn("Saqlandi", text)
+            self.assertLess(len(text.replace("&amp;", "&")), 4096)
+        text = await self.tap(ALI, "end:1")
+        self.assertIn("… yana", text)
+        self.assertLess(len(text.replace("&amp;", "&")), 4096)
+        self.assertLess(len(await self.tap(ADMIN, f"adm:t:{test}")), 4096)
 
     async def test_old_test_keeps_working_without_window(self):
         await self.join(ALI, "Ali Valiyev")

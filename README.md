@@ -43,6 +43,10 @@ Admin test yechmaydi, unga faqat admin panel ko'rinadi.
 Kalit PDF ichida matn bo'lishi kerak (skaner/rasm emas): `1-A 2-B 3-C`, yoki jadval.
 O'qilmasa, kalitni matn qilib yuborish mumkin. Variantlar: A–E.
 
+Bitta testda variantli va yoziladigan savollar aralash bo'lishi mumkin, turini kalit belgilaydi:
+`1-A` variantli, `36-mitoxondriya` yoziladigan (har biri yangi qatorda), `38-yadro / nukleus` bir nechta to'g'ri javob.
+Katta-kichik harf, ortiqcha bo'shliq va `3,5`/`3.5` farq qilmaydi, imlo xatosi esa xato hisoblanadi.
+
 ## O'quvchi: `/start`
 Ism familiya (xato yozilgani qabul qilinmaydi) → tasdiqlash → admin qabul qilishi → test tanlash → Boshlash (PDF keladi, vaqt ketadi) → javoblar: `1a 2b 3c` yoki hammasi birdan `abc`.
 Savollar PDF'i himoyalangan holda yuboriladi: Telegram uni uzatish va saqlashga yo'l qo'ymaydi.

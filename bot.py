@@ -25,7 +25,9 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-from answers import AnswerError, format_answers, parse_answers, parse_key, parse_typed, pdf_text
+from answers import (
+    AnswerError, format_answers, is_choice, is_correct, looks_like_key, parse_student, pdf_text, ranges, read_key,
+)
 from db import DB, load
 from names import BadName, clean_name
 
@@ -66,6 +68,50 @@ HOW_TO = (
     "Har xabardan keyin bot saqlangan javoblarni ko'rsatadi, ularni tekshirib oling."
 )
 HOW_TO_SHORT = "To'g'ri yozish: <code>1a 2b 3c</code> (avval raqam, keyin lotincha harf)."
+
+
+def split_types(key):
+    """(variantli, yoziladigan) savollar raqami"""
+    choice = [n for n in sorted(key) if is_choice(key[n])]
+    return choice, [n for n in sorted(key) if not is_choice(key[n])]
+
+
+def how_to(key, short=False):
+    choice, written = split_types(key)
+    if not written:
+        return HOW_TO_SHORT if short else HOW_TO
+    text = "✍️ <b>Javob yozish</b>\n"
+    if choice:
+        text += f"🔤 {ranges(choice)}: harfini yozing\n<code>{' '.join(f'{n}a' for n in choice[:3])}</code>\n"
+    example = "\n".join(f"{n}-javob" for n in written[:2])
+    text += f"📝 {ranges(written)}: javobini yozing, har biri yangi qatorda\n<code>{example}</code>"
+    if not short:
+        text += (f"\n\n🔄 O'zgartirish: o'sha savolni qayta yuboring\n"
+                 "⚠️ Imloga e'tibor bering. Katta-kichik harf farqi yo'q.")
+    return text
+
+
+def questions(key):
+    choice, written = split_types(key)
+    return f"{len(key)}" + (f" (🔤 {len(choice)} variantli, 📝 {len(written)} yoziladigan)" if written else "")
+
+
+def shorten(items, sep, limit):
+    """Telegram xabari 4096 belgidan oshmasligi uchun. HTML uchun xavfsiz matn qaytaradi."""
+    shown, size = [], 0
+    for item in items:
+        size += len(item) + len(sep)
+        if size > limit:
+            return escape(sep.join(shown), quote=False) + f"{sep}… yana {len(items) - len(shown)} ta"
+        shown.append(item)
+    return escape(sep.join(shown), quote=False)
+
+
+def show_answers(answers, key, limit=1200, sep=", "):
+    """Variantlilar bir qatorda, yoziladiganlar har biri yangi qatorda."""
+    letters = [f"{n}-{a}" for n, a in sorted(answers.items()) if is_choice(key[n])]
+    written = [f"{n}-{a}" for n, a in sorted(answers.items()) if not is_choice(key[n])]
+    return "\n".join(filter(None, [sep.join(map(escape, letters)), shorten(written, "\n", limit)]))
 
 BLOCKED = "🚫 Ustoz siz uchun botni yopgan. Savol bo'lsa, ustozingizga murojaat qiling."
 WAITING = "🕓 So'rovingiz ustozga yuborilgan. Tasdiqlagach, bot sizga xabar beradi."
@@ -171,7 +217,7 @@ def percent(score, total):
 def grade(attempt):
     """To'g'ri javoblar soni."""
     key, given = load(attempt["key"]), load(attempt["answers"])
-    return sum(given.get(n) == answer for n, answer in key.items())
+    return sum(is_correct(answer, given.get(n)) for n, answer in key.items())
 
 
 def summary(attempt):
@@ -179,11 +225,11 @@ def summary(attempt):
     key, answers = load(attempt["key"]), load(attempt["answers"])
     total, given, score = len(key), len(answers), grade(attempt)
     # To'g'ri javob aytilmaydi: boshqalar hali shu testni ishlayotgan bo'lishi mumkin
-    wrong = [f"{n}-{answers[n]}" for n in sorted(key) if n in answers and answers[n] != key[n]]
+    wrong = {n: a for n, a in answers.items() if not is_correct(key[n], a)}
     empty = [str(n) for n in sorted(key) if n not in answers]
     details = ""
     if wrong:
-        details += "\n\n❌ <b>Xato javoblar</b> (savol raqami va siz bergan javob):\n" + ", ".join(wrong)
+        details += "\n\n❌ <b>Xato javoblar</b> (savol raqami va siz bergan javob):\n" + show_answers(wrong, key)
     if empty:
         details += "\n\n➖ <b>Javobsiz savollar:</b>\n" + ", ".join(empty)
     return (
@@ -365,20 +411,19 @@ def is_pdf(message: Message):
     )
 
 
-async def looks_like_key(bot: Bot, document):
+async def is_key_file(bot: Bot, document):
     if (document.file_size or 0) > MAX_KEY_SIZE:
         return False
     try:
         data = await bot.download(document)
-        parse_key(await asyncio.to_thread(pdf_text, data.read()))
-        return True
+        return looks_like_key(await asyncio.to_thread(pdf_text, data.read()))
     except Exception:  # o'qilmasa yoki javoblar topilmasa, bu oddiy savollar fayli
         return False
 
 
 @admin.message(NewTest.pdf, is_pdf)
 async def new_pdf(message: Message, state: FSMContext, bot: Bot):
-    if await looks_like_key(bot, message.document):
+    if await is_key_file(bot, message.document):
         return await message.answer(
             "⚠️ Bu <b>javoblar kaliti</b> ekan! Uni yuborsangiz, o'quvchilar javoblarni ko'radi.\n"
             "Hozir <b>savollar</b> PDF faylini yuboring:"
@@ -386,10 +431,15 @@ async def new_pdf(message: Message, state: FSMContext, bot: Bot):
     await state.update_data(file_id=message.document.file_id)
     await state.set_state(NewTest.key)
     await message.answer(
-        "3/5. <b>Javoblar kaliti</b> PDF faylini yuboring.\n"
-        "Fayl ichida, masalan: <code>1-A 2-B 3-C</code>\n"
-        "Kalitni matn qilib yozsangiz ham bo'ladi."
+        f"3/5. <b>Javoblar kaliti</b>ni yuboring (PDF yoki matn).\n\n{KEY_FORMAT}"
     )
+
+
+KEY_FORMAT = (
+    "🔤 Variantli:\n<code>1-A 2-B 3-C</code>\n"
+    "📝 Yoziladigan, har biri yangi qatorda:\n<code>36-mitoxondriya\n37-46</code>\n"
+    "➕ Bir nechta to'g'ri javob:\n<code>38-yadro / nukleus</code>"
+)
 
 
 @admin.message(NewTest.key, is_pdf)
@@ -404,29 +454,32 @@ async def new_key_pdf(message: Message, state: FSMContext, bot: Bot):
         return await message.answer("❗️ PDF o'qilmadi. Boshqa fayl yoki kalitni matn qilib yuboring.")
     if not text.strip():
         return await message.answer(
-            "❗️ PDF ichida matn yo'q (rasm yoki skaner). Kalitni matn qilib yuboring: "
-            "<code>1a 2b 3c</code>"
+            f"❗️ PDF ichida matn yo'q (rasm yoki skaner). Kalitni matn qilib yuboring:\n\n{KEY_FORMAT}"
         )
-    await accept_key(message, state, text)
+    await accept_key(message, state, text, typed=False)
 
 
 @admin.message(NewTest.key, F.text)
 async def new_key_text(message: Message, state: FSMContext):
-    await accept_key(message, state, message.text, parse_typed)
+    await accept_key(message, state, message.text, typed=True)
 
 
-async def accept_key(message: Message, state: FSMContext, text: str, parse=parse_answers):
+async def accept_key(message: Message, state: FSMContext, text: str, typed: bool):
     try:
-        key = parse_key(text, parse)
+        key, skipped = read_key(text, typed)
     except AnswerError as e:
         return await message.answer(
-            f"❗️ {escape(str(e), quote=False)}\nFaylni tuzatib qayta yuboring yoki kalitni matn qilib yozing: "
-            "<code>1a 2b 3c</code>"
+            f"❗️ {escape(str(e), quote=False)}\nFaylni tuzatib qayta yuboring yoki kalitni matn qilib yozing:\n\n{KEY_FORMAT}"
         )
     await state.update_data(key=key)
     await state.set_state(NewTest.window)
+    warning = ""
+    if skipped:
+        warning = f"⚠️ <b>Bu qatorlar hisobga olinmadi:</b>\n{shorten([s[:60] for s in skipped], chr(10), 300)}\n\n"
     await message.answer(
-        f"🔑 {len(key)} ta javob o'qildi:\n<code>{format_answers(key)}</code>\n\n4/5. {ASK_WINDOW}"
+        f"🔑 {len(key)} ta javob o'qildi{questions(key)[len(str(len(key))):]}:\n"
+        f"<code>{show_answers(key, key, 1400, '  ')}</code>\n\n"
+        f"{warning}Xato bo'lsa: /cancel\n\n4/5. {ASK_WINDOW}"
     )
 
 
@@ -468,7 +521,7 @@ async def new_minutes(message: Message, state: FSMContext):
     now = time.time()
     opens, closes = next_window(data["start"], data["end"], now)
     await message.answer(
-        f"<b>{escape(data['title'])}</b>\nSavollar: {len(data['key'])}\n"
+        f"<b>{escape(data['title'])}</b>\nSavollar: {questions(data['key'])}\n"
         f"Ochiq: <b>{window_text(opens, closes, now)}</b>{' (darhol ochiladi)' if opens <= now else ''}\n"
         f"Har bir o'quvchiga: {minutes} daqiqa\n\n"
         "Kalit to'g'riligini tekshiring. E'lon qilinsinmi?",
@@ -708,7 +761,7 @@ def csv_file(name, header, rows):
 
 
 async def show_test(bot: Bot, user_id, db: DB, test):
-    now, i = time.time(), test["id"]
+    now, i, key = time.time(), test["id"], load(test["key"])
     stage = phase(test, now)
     is_open = stage != "closed"
     label = {"waiting": "kutilmoqda", "open": "ochiq", "closed": "yopiq"}[stage]
@@ -718,7 +771,7 @@ async def show_test(bot: Bot, user_id, db: DB, test):
     await bot.send_message(
         user_id,
         f"<b>{escape(test['title'])}</b>\nHolat: {PHASE_ICON[stage]} {label}\n"
-        f"Soat oralig'i: {window}\nHar bir o'quvchiga: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{format_answers(load(test['key']))}</code>",
+        f"Soat oralig'i: {window}\nHar bir o'quvchiga: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{show_answers(key, key, 1400, '  ')}</code>",
         reply_markup=keyboard(
             [("📊 Natijalarni ko'rish", f"adm:res:{i}"), ("⏱ Vaqtni o'zgartirish", f"adm:min:{i}")],
             [("🔴 Yopish" if is_open else "🟢 Ochish", f"adm:tog:{i}"),
@@ -922,7 +975,7 @@ async def list_tests(message: Message, db: DB):
     if attempt and attempt["deadline"] > time.time():
         return await message.answer(
             f"Siz «{escape(attempt['title'])}» testini ishlayapsiz.\n"
-            f"⏳ Qoldi: {duration(attempt['deadline'] - time.time())}\n\n{HOW_TO}"
+            f"⏳ Qoldi: {duration(attempt['deadline'] - time.time())}\n\n{how_to(load(attempt['key']))}"
         )
     now = time.time()
     tests = db.available_tests(message.from_user.id, now)[:90]
@@ -946,7 +999,7 @@ async def test_info(call: CallbackQuery, db: DB, bot: Bot):
         return await bot.send_message(
             call.from_user.id, "Siz bu testni allaqachon boshlagansiz. Test faqat bir marta ishlanadi."
         )
-    about = f"<b>{escape(test['title'])}</b>\nSavollar: {len(load(test['key']))}\nVaqt: {test['minutes']} daqiqa\n"
+    about = f"<b>{escape(test['title'])}</b>\nSavollar: {questions(load(test['key']))}\nVaqt: {test['minutes']} daqiqa\n"
     if test["closes"]:
         about += f"Ochiq: {window_text(test['opens'], test['closes'], now)}\n"
     if phase(test, now) == "waiting":
@@ -961,7 +1014,7 @@ async def test_info(call: CallbackQuery, db: DB, bot: Bot):
                   f"<b>{duration(left)}</b> bo'ladi.\n")
     await bot.send_message(
         call.from_user.id,
-        f"{about}\n{HOW_TO}\n\n"
+        f"{about}\n{how_to(load(test['key']))}\n\n"
         "⚠️ Boshlashni bossangiz PDF yuboriladi va vaqt ketadi. Test faqat bir marta ishlanadi.",
         reply_markup=keyboard([("▶️ Boshlash", f"go:{test['id']}")]),
     )
@@ -1001,7 +1054,7 @@ async def begin(call: CallbackQuery, db: DB, bot: Bot):
     await notify(
         bot, user_id,
         f"⏱ Vaqt boshlandi: <b>{f"{test['minutes']} daqiqa" if full else duration(deadline - now)}</b>\n"
-        f"Tugash vaqti: <b>{clock(deadline)}</b> (Toshkent)\n\n{HOW_TO}",
+        f"Tugash vaqti: <b>{clock(deadline)}</b> (Toshkent)\n\n{how_to(load(test['key']))}",
     )
 
 
@@ -1034,28 +1087,21 @@ async def receive_answers(message: Message, db: DB, bot: Bot):
     if time.time() >= attempt["deadline"]:
         return await expire(bot, db, attempt)
 
-    total = len(load(attempt["key"]))
+    key = load(attempt["key"])
+    total = len(key)
     try:
-        given = parse_typed(message.text)
-        # Raqamsiz harflar 1-savoldan sanaladi: to'liq bo'lmasa, avvalgi javoblarni buzib qo'yishi mumkin
-        if not re.search(r"\d", message.text) and len(given) != total:
-            raise AnswerError(
-                f"Testda {total} ta savol bor, siz raqamsiz {len(given)} ta harf yozdingiz. "
-                "Savol raqamini ham yozing."
-            )
-        if max(given) > total:
-            raise AnswerError(f"Testda {total} ta savol bor, siz {max(given)}-savolga javob yozdingiz.")
+        given = parse_student(message.text, key)
     except AnswerError as e:
-        return await message.answer(f"❗️ {escape(str(e), quote=False)} Javoblar saqlanmadi.\n\n{HOW_TO_SHORT}")
+        return await message.answer(f"❗️ {escape(str(e), quote=False)} Javoblar saqlanmadi.\n\n{how_to(key, short=True)}")
 
     before = load(attempt["answers"])
     merged = before | given
     db.save_answers(attempt["id"], merged)
     empty = [str(n) for n in range(1, total + 1) if n not in merged]
-    text = f"💾 Saqlandi ({len(merged)}/{total}):\n<code>{format_answers(merged)}</code>\n"
+    text = f"💾 Saqlandi ({len(merged)}/{total}):\n<code>{show_answers(merged, key, sep='  ')}</code>\n"
     changed = [f"{n}: {before[n]} → {a}" for n, a in given.items() if before.get(n, a) != a]
     if changed:
-        text += "\n🔄 O'zgartirildi: " + ", ".join(changed)
+        text += "\n🔄 O'zgartirildi: " + shorten(changed, ", ", 500)
     if empty:
         text += "\n➖ Javobsiz: " + ", ".join(empty)
     text += "\n\n📊 Nechta to'g'ri va noto'g'ri ekanini bilish uchun «🏁 Testni yakunlash» ni bosing."
@@ -1064,8 +1110,9 @@ async def receive_answers(message: Message, db: DB, bot: Bot):
 
 
 @student.message()
-async def other(message: Message):
-    await message.answer(HOW_TO)
+async def other(message: Message, db: DB):
+    attempt = db.active(message.from_user.id)
+    await message.answer(how_to(load(attempt["key"])) if attempt else HOW_TO)
 
 
 @student.edited_message()
