@@ -68,6 +68,17 @@ ADMIN_MENU = ReplyKeyboardMarkup(
               [KeyboardButton(text=BTN_DELETE)]],
     resize_keyboard=True, is_persistent=True,
 )
+# Yangilanishdan keyin hammaga bir marta boradigan xabar. NEWS_ID o'zgarmaguncha qayta yuborilmaydi
+NEWS_ID = "2027-01-01"
+NEWS = (
+    "🎉 <b>Bot yangilandi!</b>\n\n"
+    f"🆘 <b>Yordam.</b> Biror narsani tushunmasangiz, pastdagi «{BTN_HELP}» tugmasini bosib savolingizni yozing. "
+    "Javob yetarli bo'lmasa, adminga yozishingiz mumkin.\n\n"
+    "✍️ <b>Javob yozish osonlashdi.</b> <code>1a 2b 3c</code>, <code>1) A</code> yoki <code>1-savol: A</code> deb yozsangiz ham "
+    "bot tushunadi. Tushunmagan joyini o'zi ko'rsatadi.\n\n"
+    f"📅 <b>Test sanasi.</b> «{BTN_TESTS}» bo'limida hali ochilmagan testning kuni va soati ko'rinadi."
+)
+NEWS_DELAY = 60  # soniya: bot shuncha vaqt barqaror ishlagachgina xabar ketadi
 HOW_TO = (
     "✍️ <b>Javobni shunday yozing:</b>\n<code>1a 2b 3c</code>\n\n"
     "🔄 O'zgartirish: qayta yuboring, masalan <code>2d</code>"
@@ -280,10 +291,11 @@ async def ack(call: CallbackQuery, text=None, show_alert=False):
 
 
 async def notify(bot: Bot, user_id, text, reply_markup=None):
+    """True: xabar yetkazildi."""
     for _ in range(3):
         try:
             await bot.send_message(user_id, text, reply_markup=reply_markup)
-            return
+            return True
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after)
         except TelegramNetworkError as e:
@@ -291,7 +303,8 @@ async def notify(bot: Bot, user_id, text, reply_markup=None):
             await asyncio.sleep(2)
         except TelegramAPIError as e:
             log.warning("Xabar yuborilmadi (%s): %s", user_id, e)
-            return
+            return False
+    return False
 
 
 async def expire(bot: Bot, db: DB, attempt):
@@ -339,6 +352,29 @@ async def broadcast(bot: Bot, messages):
     for user_id, text, buttons in messages:
         await notify(bot, user_id, text, buttons)
         await asyncio.sleep(0.05)
+
+
+async def send_news(bot: Bot, db: DB, admin_ids):
+    """Yangilik xabari. Navbat bazada turadi: bot qayta ishga tushsa, qolganidan davom etadi."""
+    await asyncio.sleep(NEWS_DELAY)
+    db.queue_news(NEWS_ID)
+    sent = failed = 0
+    for user_id in db.news_queue():
+        if user_id in admin_ids or db.is_blocked(user_id):
+            db.drop_news(user_id)
+            continue
+        # Menyu ham yangilanadi: eski foydalanuvchilarda «Yordam» tugmasi shu xabar bilan paydo bo'ladi
+        if await notify(bot, user_id, NEWS, MENU if db.user(user_id) else HELP_MENU):
+            sent += 1
+        else:
+            failed += 1
+        db.drop_news(user_id)  # yuborilgandan keyin: yarim yo'lda o'chib qolsa, hech kim xabarsiz qolmaydi
+        await asyncio.sleep(0.05)
+    if sent or failed:
+        log.info("Yangilik xabari: %s yetkazildi, %s yetkazilmadi", sent, failed)
+        for admin_id in admin_ids:
+            await notify(bot, admin_id, f"📣 Yangilanish haqidagi xabar yuborildi.\n✅ Yetkazildi: {sent}"
+                         + (f"\n❌ Yetkazilmadi: {failed} (botni o'chirgan yoki tarmoq xatosi)" if failed else ""))
 
 
 async def report_closed(bot: Bot, db: DB, admin_ids, test):
@@ -1520,6 +1556,7 @@ async def main():
     except TelegramAPIError as e:
         log.warning("Buyruqlar ro'yxati o'rnatilmadi: %s", e)
     timer = asyncio.create_task(watch_deadlines(bot, db, dp["admin_ids"]))
+    background(send_news(bot, db, dp["admin_ids"]))
     try:
         await dp.start_polling(bot)
     finally:

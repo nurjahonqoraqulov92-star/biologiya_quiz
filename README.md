@@ -75,4 +75,9 @@ Bloklanganlarga yordam yopiq. Bir kishiga kuniga 20 ta savol.
 - Adminda @username bo'lsin: shunda o'quvchining savoli yozish maydonida tayyor turadi.
 - Botda o'quvchi ko'radigan narsa o'zgarsa, `assistant.py` dagi `GUIDE` ni ham yangilang, aks holda Gemini eskisini aytadi.
 
+## Yangilanish haqida xabar
+Yangi versiya ishga tushib, 1 daqiqa barqaror ishlagach, bot hammaga (tasdiq kutayotganlarga ham, bloklanganlardan tashqari)
+«Bot yangilandi» xabarini bir marta yuboradi, adminga esa nechta odamga yetganini yozadi.
+Keyingi yangilanishda `bot.py` dagi `NEWS` matnini va `NEWS_ID` ni o'zgartiring. `NEWS_ID` o'zgarmasa, hech kimga xabar bormaydi.
+
 Ma'lumotlar `bot.db` faylida. Testlar: `python -m unittest discover tests`

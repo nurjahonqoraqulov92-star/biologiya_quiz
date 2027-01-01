@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS attempts(
     score INTEGER,
     UNIQUE(user_id, test_id)
 );
+-- E'lon qilingan yangiliklar va xabari hali yuborilmaganlar
+CREATE TABLE IF NOT EXISTS news(
+    id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS news_queue(
+    user_id INTEGER PRIMARY KEY
+);
 -- Bir vaqtda faqat bitta faol test
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON attempts(user_id) WHERE status = 'active';
 """
@@ -109,6 +116,21 @@ class DB:
     def unblock(self, user_id):
         """False: bloklanmagan edi."""
         return self.con.execute("DELETE FROM blocked WHERE user_id=?", (user_id,)).rowcount == 1
+
+    # --- yangiliklar
+    def queue_news(self, news_id):
+        """Yangilik birinchi marta ko'rilsa, hozirgi foydalanuvchilarni navbatga qo'yadi. Keyin qo'shilganlarga u bormaydi."""
+        if self.one("SELECT 1 FROM news WHERE id=?", news_id):
+            return
+        self.con.execute(
+            """INSERT OR IGNORE INTO news_queue SELECT id FROM users UNION SELECT user_id FROM pending""")
+        self.con.execute("INSERT INTO news VALUES(?)", (news_id,))
+
+    def news_queue(self):
+        return [r["user_id"] for r in self.all("SELECT user_id FROM news_queue ORDER BY user_id")]
+
+    def drop_news(self, user_id):
+        self.con.execute("DELETE FROM news_queue WHERE user_id=?", (user_id,))
 
     # --- testlar
     def add_test(self, title, file_id, key, minutes, opens=None, closes=None):
