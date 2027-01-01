@@ -8,25 +8,29 @@ import re
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
     KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from dotenv import load_dotenv
 
+import assistant
 from answers import (
-    AnswerError, format_answers, is_choice, is_correct, looks_like_key, parse_student, pdf_text, ranges, read_key,
+    AnswerError, Incomplete, format_answers, is_choice, docx_text, is_correct, looks_like_key, pdf_text, ranges,
+    parse_typed, read_fix, read_key, read_student,
 )
 from db import DB, load
 from names import BadName, clean_name
@@ -34,17 +38,25 @@ from names import BadName, clean_name
 BASE = Path(__file__).parent
 TASHKENT = timezone(timedelta(hours=5))
 DAY_MINUTES = 1440
+MAX_DAYS_AHEAD = 365  # undan uzog'i ko'pincha yil xato yozilgani
+WEEKDAYS = ("dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba", "yakshanba")
 WARN_BEFORE = 10 * 60  # tugashiga shuncha soniya qolganda eslatiladi
 MAX_KEY_SIZE = 20 * 1024 * 1024  # Telegram botlari uchun yuklab olish chegarasi
 
 BTN_TESTS = "📝 Testlar"
+BTN_HELP = "🆘 Yordam"
+SUPPORT_ID = 7956307081  # Gemini javob bera olmagan savollar shu odamning shaxsiy chatiga yoziladi
+HELP_LENGTH = 500  # savol uzunligi, belgi
+HELP_PER_DAY = 20  # bir kishining Gemini'ga kunlik savollari
 RATING_TOP = 20
 USERS_PAGE = 30
 MEDALS = {1: "🥇 ", 2: "🥈 ", 3: "🥉 "}
 MENU = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=BTN_TESTS)]],
+    keyboard=[[KeyboardButton(text=BTN_TESTS), KeyboardButton(text=BTN_HELP)]],
     resize_keyboard=True,
 )
+# Ro'yxatdan o'tmagan va tasdiq kutayotganlarga
+HELP_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_HELP)]], resize_keyboard=True)
 BTN_NEW = "➕ Yangi test"
 BTN_RESULTS = "📊 Natijalar"
 BTN_RATING = "🏆 Reyting"
@@ -57,17 +69,10 @@ ADMIN_MENU = ReplyKeyboardMarkup(
     resize_keyboard=True, is_persistent=True,
 )
 HOW_TO = (
-    "✍️ <b>Javobni qanday yozish kerak</b>\n"
-    "Savol raqami, yoniga javob harfi:\n<code>1a 2b 3c 4d</code>\n\n"
-    "✅ Katta-kichik harf farqi yo'q: <code>1A 2B</code> ham, <code>1-a, 2-b</code> ham bo'ladi.\n"
-    "✅ Bo'lib yuborish mumkin: avval <code>1a 2b</code>, keyin <code>3c 4d</code>\n"
-    "✅ Javobni o'zgartirish: yangisini yuboring, masalan <code>5b</code>\n"
-    "✅ Hammasini birdan, raqamsiz: <code>abcd...</code> (harflar soni savollar soniga teng bo'lsin)\n\n"
-    "❌ <code>a1 b2</code>: avval raqam, keyin harf yoziladi\n"
-    "❌ Kirillcha harf, so'z yoki rasm yubormang. Faqat lotincha A, B, C, D, E\n\n"
-    "Har xabardan keyin bot saqlangan javoblarni ko'rsatadi, ularni tekshirib oling."
+    "✍️ <b>Javobni shunday yozing:</b>\n<code>1a 2b 3c</code>\n\n"
+    "🔄 O'zgartirish: qayta yuboring, masalan <code>2d</code>"
 )
-HOW_TO_SHORT = "To'g'ri yozish: <code>1a 2b 3c</code> (avval raqam, keyin lotincha harf)."
+HOW_TO_SHORT = "Shunday yozing: <code>1a 2b 3c</code>"
 
 
 def split_types(key):
@@ -80,15 +85,15 @@ def how_to(key, short=False):
     choice, written = split_types(key)
     if not written:
         return HOW_TO_SHORT if short else HOW_TO
-    text = "✍️ <b>Javob yozish</b>\n"
+    lines = []
     if choice:
-        text += f"🔤 {ranges(choice)}: harfini yozing\n<code>{' '.join(f'{n}a' for n in choice[:3])}</code>\n"
-    example = "\n".join(f"{n}-javob" for n in written[:2])
-    text += f"📝 {ranges(written)}: javobini yozing, har biri yangi qatorda\n<code>{example}</code>"
+        letters = " ".join(f"{n}{a}" for n, a in zip(choice, "abc"))
+        lines.append(f"🔤 {ranges(choice)}: <code>{letters}</code>")
+    example = "\n".join(f"{n}-{word}" for n, word in zip(written, ("hujayra", "12")))
+    lines.append(f"📝 {ranges(written)}, har biri yangi qatorda:\n<code>{example}</code>")
     if not short:
-        text += (f"\n\n🔄 O'zgartirish: o'sha savolni qayta yuboring\n"
-                 "⚠️ Imloga e'tibor bering. Katta-kichik harf farqi yo'q.")
-    return text
+        lines.append("\n🔄 O'zgartirish: o'sha savolni qayta yuboring")
+    return "✍️ <b>Javobni shunday yozing:</b>\n" + "\n".join(lines)
 
 
 def questions(key):
@@ -128,12 +133,15 @@ class NewTest(StatesGroup):
     title = State()
     pdf = State()
     key = State()
+    check = State()
+    date = State()
     window = State()
     minutes = State()
     confirm = State()
 
 
 class EditTest(StatesGroup):
+    date = State()
     window = State()
     minutes = State()
 
@@ -150,11 +158,11 @@ def clock(ts):
 
 def parse_window(text):
     """'19:00-21:00' -> (boshi, oxiri), yarim tundan boshlab daqiqada. Tushunarsiz bo'lsa None."""
-    time_re = r"([0-9]{1,2})[:.]([0-9]{2})"
-    m = re.fullmatch(rf"{time_re}\s*(?:[-–—]|dan\b|\s)\s*{time_re}(?:\s*gacha)?", (text or "").strip().lower())
+    time_re = r"([0-9]{1,2})(?:[:.]([0-9]{2}))?"
+    m = re.fullmatch(rf"(?:soat\s+)?{time_re}\s*(?:[-–—]|dan\b|\s)\s*{time_re}\s*(?:gacha)?", (text or "").strip().lower())
     if not m:
         return None
-    h1, m1, h2, m2 = map(int, m.groups())
+    h1, m1, h2, m2 = (int(x or 0) for x in m.groups())
     if (h2, m2) == (24, 0):
         h2 = 0
     if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59 or (h1, m1) == (h2, m2):
@@ -166,14 +174,38 @@ def window_minutes(start, end):
     return (end - start) % DAY_MINUTES  # yarim tundan o'tsa ham to'g'ri
 
 
-def next_window(start, end, now):
-    """Eng yaqin tugamagan oraliq (opens, closes). Kechagisi yarim tundan o'tgan bo'lishi mumkin."""
-    midnight = datetime.fromtimestamp(now, TASHKENT).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    for day in (-1, 0, 1):
-        opens = midnight + (day * DAY_MINUTES + start) * 60
-        closes = opens + window_minutes(start, end) * 60
-        if closes > now:
-            return opens, closes
+def local_date(ts):
+    return datetime.fromtimestamp(ts, TASHKENT).date()
+
+
+def parse_date(text, today):
+    """'25.01', '25.01.2027', 'ertaga' -> date. Tushunarsiz yoki mavjud bo'lmagan kun bo'lsa None."""
+    text = (text or "").strip().lower()
+    if text in ("bugun", "ertaga"):
+        return today + timedelta(days=1 if text == "ertaga" else 0)
+    m = re.fullmatch(r"([0-9]{1,2})[./]([0-9]{1,2})(?:[./]([0-9]{4}|[0-9]{2}))?\.?", text)
+    if not m:
+        return None
+    year = m[3] and int(m[3]) + (2000 if len(m[3]) == 2 else 0)
+    found = []
+    for y in [today.year, today.year + 1] if year is None else [year]:
+        try:
+            found.append(date(y, int(m[2]), int(m[1])))
+        except ValueError:  # 31.02 kabi
+            pass
+    # Yilsiz "10.01" dekabrda kelasi yanvar, 11-yanvarda esa o'tib ketgan kun
+    near = [d for d in found if d >= today and (d.year == today.year or (d - today).days <= 180)]
+    return (near or found or [None])[0]
+
+
+def day_window(when, start, end):
+    """Tanlangan kundagi oraliq (opens, closes). Yarim tundan o'tsa, ertasi kuni yopiladi."""
+    opens = datetime(when.year, when.month, when.day, tzinfo=TASHKENT).timestamp() + start * 60
+    return opens, opens + window_minutes(start, end) * 60
+
+
+def full_date(when):
+    return f"{when:%d.%m.%Y}, {WEEKDAYS[when.weekday()]}"
 
 
 def hour(ts):
@@ -181,9 +213,9 @@ def hour(ts):
 
 
 def day(ts, now):
-    date = datetime.fromtimestamp(ts, TASHKENT).date()
-    days = (date - datetime.fromtimestamp(now, TASHKENT).date()).days
-    return {0: "bugun", 1: "ertaga"}.get(days) or date.strftime("%d.%m")
+    when, today = local_date(ts), local_date(now)
+    return {0: "bugun", 1: "ertaga"}.get((when - today).days) or when.strftime(
+        "%d.%m" if when.year == today.year else "%d.%m.%Y")
 
 
 def window_text(opens, closes, now):
@@ -391,7 +423,7 @@ async def cancel(message: Message, state: FSMContext):
 async def new_test(event: Message | CallbackQuery, state: FSMContext, bot: Bot):
     await leave_step(event, state)
     await state.set_state(NewTest.title)
-    await bot.send_message(event.from_user.id, "1/5. Test nomini yozing:")
+    await bot.send_message(event.from_user.id, "1/6. Test nomini yozing:")
 
 
 @admin.message(NewTest.title, F.text)
@@ -401,7 +433,7 @@ async def new_title(message: Message, state: FSMContext):
         return await message.answer("Test nomini yozing: 60 belgidan oshmasin va / bilan boshlanmasin.")
     await state.update_data(title=title)
     await state.set_state(NewTest.pdf)
-    await message.answer("2/5. Savollar yozilgan <b>PDF</b> faylni yuboring:")
+    await message.answer("2/6. Savollar yozilgan <b>PDF</b> faylni yuboring:")
 
 
 def is_pdf(message: Message):
@@ -431,32 +463,45 @@ async def new_pdf(message: Message, state: FSMContext, bot: Bot):
     await state.update_data(file_id=message.document.file_id)
     await state.set_state(NewTest.key)
     await message.answer(
-        f"3/5. <b>Javoblar kaliti</b>ni yuboring (PDF yoki matn).\n\n{KEY_FORMAT}"
+        f"3/6. <b>Javoblar kaliti</b>ni yuboring: fayl (PDF, Word) yoki qo'lda yozib.\nMasalan:\n{KEY_FORMAT}"
     )
 
 
 KEY_FORMAT = (
-    "🔤 Variantli:\n<code>1-A 2-B 3-C</code>\n"
-    "📝 Yoziladigan, har biri yangi qatorda:\n<code>36-mitoxondriya\n37-46</code>\n"
-    "➕ Bir nechta to'g'ri javob:\n<code>38-yadro / nukleus</code>"
+    "<code>1-A 2-B 3-C\n36-mitoxondriya\n37-yadro / nukleus</code>\n"
+    "(«/» — ikkalasi ham to'g'ri)"
 )
 
 
-@admin.message(NewTest.key, is_pdf)
-async def new_key_pdf(message: Message, state: FSMContext, bot: Bot):
+def is_key_document(message: Message):
+    name = (message.document.file_name or "").lower() if message.document else ""
+    return is_pdf(message) or name.endswith((".docx", ".txt"))
+
+
+def file_text(name, data):
+    """Matn va u qo'lda yozilganidek o'qilsinmi (Word ro'yxatidagi raqamlar matnga tushmaydi)."""
+    if name.endswith(".docx"):
+        return docx_text(data), True
+    if name.endswith(".txt"):
+        return data.decode("utf-8-sig", "replace"), True
+    return pdf_text(data), False
+
+
+@admin.message(StateFilter(NewTest.key, NewTest.check, NewTest.date, NewTest.window), is_key_document)
+async def new_key_file(message: Message, state: FSMContext, bot: Bot):
     if (message.document.file_size or 0) > MAX_KEY_SIZE:
         return await message.answer("Fayl 20 MB dan katta. Kichikroq fayl yuboring.")
     data = await bot.download(message.document)
     try:
-        text = await asyncio.to_thread(pdf_text, data.read())
+        text, typed = await asyncio.to_thread(file_text, (message.document.file_name or "").lower(), data.read())
     except Exception:
-        log.exception("Kalit PDF o'qilmadi")
-        return await message.answer("❗️ PDF o'qilmadi. Boshqa fayl yoki kalitni matn qilib yuboring.")
+        log.exception("Kalit fayli o'qilmadi")
+        return await message.answer("❗️ Fayl o'qilmadi. Boshqa fayl yuboring yoki kalitni shu yerga yozing.")
     if not text.strip():
         return await message.answer(
-            f"❗️ PDF ichida matn yo'q (rasm yoki skaner). Kalitni matn qilib yuboring:\n\n{KEY_FORMAT}"
+            f"❗️ Fayl ichida matn yo'q (rasm yoki skaner). Kalitni shu yerga yozing:\n\n{KEY_FORMAT}"
         )
-    await accept_key(message, state, text, typed=False)
+    await accept_key(message, state, text, typed)
 
 
 @admin.message(NewTest.key, F.text)
@@ -465,45 +510,179 @@ async def new_key_text(message: Message, state: FSMContext):
 
 
 async def accept_key(message: Message, state: FSMContext, text: str, typed: bool):
+    skipped = []
     try:
         key, skipped = read_key(text, typed)
+    except Incomplete as e:
+        if len(e.missing) > len(e.key):
+            return await wrong_key(message, e)
+        key = e.key
     except AnswerError as e:
-        return await message.answer(
-            f"❗️ {escape(str(e), quote=False)}\nFaylni tuzatib qayta yuboring yoki kalitni matn qilib yozing:\n\n{KEY_FORMAT}"
-        )
+        return await wrong_key(message, e)
+    await show_key(message, state, key, skipped)
+
+
+async def wrong_key(message: Message, error):
+    await message.answer(f"❗️ {escape(str(error), quote=False)[:600]}\n\n"
+                         f"Kalitni qayta yuboring (fayl yoki matn), masalan:\n{KEY_FORMAT}")
+
+
+def missing_in(key):
+    return [n for n in range(1, max(key) + 1) if n not in key]
+
+
+async def show_key(message: Message, state: FSMContext, key, skipped=()):
+    """Hammasi tushunarli bo'lsa darhol vaqt so'raladi, shubhali joyi bo'lsagina tasdiq kerak."""
     await state.update_data(key=key)
-    await state.set_state(NewTest.window)
-    warning = ""
+    await state.set_state(NewTest.check)
+    text = f"🔑 {len(key)} ta javob o'qildi{questions(key)[len(str(len(key))):]}:\n" \
+           f"<code>{show_answers(key, key, 1400, '  ')}</code>\n\n"
     if skipped:
-        warning = f"⚠️ <b>Bu qatorlar hisobga olinmadi:</b>\n{shorten([s[:60] for s in skipped], chr(10), 300)}\n\n"
-    await message.answer(
-        f"🔑 {len(key)} ta javob o'qildi{questions(key)[len(str(len(key))):]}:\n"
-        f"<code>{show_answers(key, key, 1400, '  ')}</code>\n\n"
-        f"{warning}Xato bo'lsa: /cancel\n\n4/5. {ASK_WINDOW}"
-    )
+        text += f"⚠️ <b>Bu qatorlar hisobga olinmadi:</b>\n{shorten([s[:60] for s in skipped], chr(10), 300)}\n\n"
+    if any("," in key[n] for n in split_types(key)[1]):
+        text += ("ℹ️ Vergulli javobni o'quvchi to'liq yozishi kerak. Istalgan bittasi to'g'ri bo'lsa, "
+                 "«/» bilan ajrating: <code>yadro / nukleus</code>\n\n")
+    odd = [f"{n}-{a}" for n, a in key.items() if re.match(r"[A-Ea-e]\s", a) and not is_choice(a)]
+    if odd:
+        text += f"❓ <b>Shular yoziladigan javobmi?</b>\n{shorten(odd, chr(10), 300)}\n\n"
+    missing = missing_in(key)
+    if missing:
+        return await message.answer(f"{text}❗️ <b>Javobi yo'q savollar: {ranges(missing)}</b>\n"
+                                    f"Faqat shularni yuboring, masalan: <code>{missing[0]}-B</code>",
+                                    reply_markup=keyboard([("🔄 Boshqa kalit", "adm:keyre")]))
+    fix = "✏️ Xatosi bo'lsa, to'g'risini yuboring, masalan: <code>5-B</code>"
+    if not odd and not any(re.search(r"\d", line) for line in skipped):
+        return await ask_date(message.bot, message.from_user.id, state, f"{text}{fix}\n\n")
+    await message.answer(f"{text}{fix}",
+                         reply_markup=keyboard([("✅ Kalit to'g'ri", "adm:keyok"), ("🔄 Boshqa kalit", "adm:keyre")]))
+
+
+@admin.message(NewTest.check, F.text)
+async def fix_key(message: Message, state: FSMContext):
+    key = (await state.get_data())["key"]
+    if parse_window(message.text) and re.search(r"[:.]\d\d", message.text):
+        return await message.answer("Avval yuqoridagi «✅ Kalit to'g'ri» tugmasini bosing, keyin sana va vaqt so'raladi.")
+    try:
+        fixed = read_fix(message.text)
+    except AnswerError as e:
+        return await message.answer(f"❗️ {escape(str(e), quote=False)[:600]}")
+    merged = dict(sorted((key | fixed).items()))
+    if len(missing_in(merged)) > len(missing_in(key)):
+        return await message.answer(f"❗️ Kalitda {max(key)} ta savol bor, siz {max(fixed)}-savolni yozdingiz.")
+    await show_key(message, state, merged)
+
+
+@admin.callback_query(F.data.in_({"adm:keyok", "adm:keyre"}), NewTest.check)
+async def check_key(call: CallbackQuery, state: FSMContext, bot: Bot):
+    if call.data == "adm:keyre":
+        await ack(call)
+        await state.set_state(NewTest.key)
+        return await bot.send_message(call.from_user.id, f"Kalitni yuboring (fayl yoki matn), masalan:\n{KEY_FORMAT}")
+    missing = missing_in((await state.get_data())["key"])
+    if missing:
+        return await ack(call, f"Javobi yo'q savollar: {ranges(missing)[:150]}", show_alert=True)
+    await ack(call)
+    await ask_date(bot, call.from_user.id, state)
+
+
+def day_buttons(now):
+    """Yaqin 7 kun. Tugmada to'liq sana turadi: ertasiga bosilsa ham kun siljib ketmaydi."""
+    days = [local_date(now) + timedelta(days=i) for i in range(7)]
+    names = ["Bugun", "Ertaga"] + [WEEKDAYS[d.weekday()].capitalize() for d in days[2:]]
+    buttons = [(f"{name} {d:%d.%m}", f"adm:day:{d:%d.%m.%Y}") for name, d in zip(names, days)]
+    return keyboard(*[buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+
+
+async def ask_date(bot: Bot, chat, state: FSMContext, text=""):
+    """Test kunini so'raydi. Avval kiritilganlar (nom, PDF, kalit) saqlanib turadi."""
+    is_new = await state.get_state() in NewTest
+    await state.set_state(NewTest.date if is_new else EditTest.date)
+    await bot.send_message(
+        chat, f"{text}{'4/6. ' if is_new else ''}Test qaysi kuni bo'lsin?\n"
+              "Kunni tanlang yoki sanani yozing, masalan: <code>25.01</code>",
+        reply_markup=day_buttons(time.time()))
+
+
+async def set_date(bot: Bot, chat, state: FSMContext, when):
+    today = local_date(time.time())
+    problem = ("Sana tushunarsiz yoki bunday kun yo'q." if when is None
+               else f"{full_date(when)}: bu kun o'tib ketgan." if when < today
+               else f"{full_date(when)}: bir yildan uzoq kunga qo'yib bo'lmaydi." if (when - today).days > MAX_DAYS_AHEAD
+               else None)
+    if problem:
+        return await ask_date(bot, chat, state, f"❗️ {problem}\n\n")
+    is_new = await state.get_state() in NewTest
+    await state.update_data(date=when)
+    await state.set_state(NewTest.window if is_new else EditTest.window)
+    await bot.send_message(chat, f"📅 <b>{full_date(when)}</b>\n\n{'5/6. ' if is_new else ''}{ASK_WINDOW}")
+
+
+# Soat so'ralgan paytda ham ishlaydi: boshqa kun tugmasini bosib, fikrni o'zgartirish mumkin
+@admin.callback_query(F.data.regexp(r"^adm:day:[0-9.]{10}$"),
+                      StateFilter(NewTest.date, NewTest.window, EditTest.date, EditTest.window))
+async def pick_date(call: CallbackQuery, state: FSMContext, bot: Bot):
+    await ack(call)
+    await set_date(bot, call.from_user.id, state, parse_date(call.data.split(":")[2], local_date(time.time())))
+
+
+@admin.message(StateFilter(NewTest.date, EditTest.date))
+async def type_date(message: Message, state: FSMContext, bot: Bot):
+    when = parse_date(message.text, local_date(time.time()))
+    if when is None and await is_key_fix(message, state):
+        return await fix_key(message, state)
+    await set_date(bot, message.from_user.id, state, when)
+
+
+async def too_late(bot: Bot, chat, state: FSMContext, closes):
+    """Admin javob berguncha oraliq tugab qolgan bo'lsa, test boshqa kunga jim surilmaydi: kun qayta so'raladi."""
+    if closes > time.time():
+        return False
+    await ask_date(bot, chat, state, "❗️ Siz tanlagan vaqt o'tib ketdi.\n\n")
+    return True
 
 
 ASK_WINDOW = ("Test soat nechadan nechagacha ochiq bo'lsin? (Toshkent vaqti)\n"
               "Masalan: <code>19:00-21:00</code>")
 
 
+async def is_key_fix(message: Message, state: FSMContext):
+    """Yangi testda sana yoki vaqt so'ralganda yozilgan '5-B' kalit tuzatishi; '19 dan', '25-yanvar' esa xato yozilgan vaqt."""
+    text = message.text
+    if await state.get_state() not in NewTest or not text or re.search(
+            r"soat|gacha|\bdan\b|\d[:./]\d\d|yanvar|fevral|mart|aprel|\bmay\b|iyun|iyul|avgust|sentabr|oktabr|noyabr|dekabr|-\s*0\d",
+            text, re.I):
+        return False
+    key = (await state.get_data())["key"]
+    m = re.match(r"\s*(\d{1,3})\s*[-–—.):=]\s*\S", text)
+    return bool(re.match(r"\s*\d{1,3}\W*[^\W\d]", text) or m and not is_choice(key.get(int(m[1]), "A")))
+
+
 @admin.message(StateFilter(NewTest.window, EditTest.window))
 async def set_window(message: Message, state: FSMContext):
     window = parse_window(message.text)
+    if not window and await is_key_fix(message, state):
+        return await fix_key(message, state)
     if not window:
         return await message.answer("❗️ Vaqt tushunarsiz. Boshlanish va tugash soatini shunday yozing: "
                                     "<code>19:00-21:00</code>\nBekor qilish: /cancel")
-    await state.update_data(start=window[0], end=window[1])
-    is_new = await state.get_state() == NewTest.window.state
+    when, now = (await state.get_data())["date"], time.time()
+    opens, closes = day_window(when, *window)
+    if closes <= now:
+        return await message.answer(
+            f"❗️ {window_text(opens, closes, now).capitalize()}: bu vaqt o'tib ketgan.\n"
+            "Boshqa soat yozing yoki boshqa kunni tanlang:", reply_markup=day_buttons(now))
+    await state.update_data(opens=opens, closes=closes)
+    is_new = await state.get_state() in NewTest
     await state.set_state(NewTest.minutes if is_new else EditTest.minutes)
     limit = window_minutes(*window)
     await message.answer(
-        f"{'5/5. ' if is_new else ''}Har bir o'quvchiga necha <b>daqiqa</b> beriladi? 1 dan {limit} gacha son yozing.\n"
+        f"{'6/6. ' if is_new else ''}Har bir o'quvchiga necha <b>daqiqa</b> beriladi? 1 dan {limit} gacha son yozing.\n"
         f"Butun oraliq uchun: <code>{limit}</code>"
     )
 
 
-async def read_minutes(message: Message, limit):
+async def read_minutes(message: Message, data):
+    limit = int(data["closes"] - data["opens"]) // 60
     text = (message.text or "").strip()
     if re.fullmatch(r"[0-9]{1,4}", text) and 1 <= int(text) <= limit:
         return int(text)
@@ -511,18 +690,18 @@ async def read_minutes(message: Message, limit):
 
 
 @admin.message(NewTest.minutes)
-async def new_minutes(message: Message, state: FSMContext):
+async def new_minutes(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    minutes = await read_minutes(message, window_minutes(data["start"], data["end"]))
-    if minutes is None:
+    minutes = await read_minutes(message, data)
+    if minutes is None or await too_late(bot, message.from_user.id, state, data["closes"]):
         return
     await state.update_data(minutes=minutes)
     await state.set_state(NewTest.confirm)
-    now = time.time()
-    opens, closes = next_window(data["start"], data["end"], now)
+    opens, closes = data["opens"], data["closes"]
     await message.answer(
         f"<b>{escape(data['title'])}</b>\nSavollar: {questions(data['key'])}\n"
-        f"Ochiq: <b>{window_text(opens, closes, now)}</b>{' (darhol ochiladi)' if opens <= now else ''}\n"
+        f"📅 <b>{full_date(local_date(opens))}, {hour(opens)} – {hour(closes)}</b>"
+        f"{' (darhol ochiladi)' if opens <= time.time() else ''}\n"
         f"Har bir o'quvchiga: {minutes} daqiqa\n\n"
         "Kalit to'g'riligini tekshiring. E'lon qilinsinmi?",
         reply_markup=keyboard([("✅ E'lon qilish", "adm:save"), ("❌ Bekor", "adm:drop")]),
@@ -532,12 +711,13 @@ async def new_minutes(message: Message, state: FSMContext):
 @admin.callback_query(F.data == "adm:save", NewTest.confirm)
 async def save_test(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     data = await state.get_data()
+    opens, closes = data["opens"], data["closes"]
+    if await too_late(bot, call.from_user.id, state, closes):
+        return await ack(call)
     await state.clear()
-    now = time.time()  # tasdiqlash kechikkan bo'lishi mumkin, kun qayta hisoblanadi
-    opens, closes = next_window(data["start"], data["end"], now)
     db.add_test(data["title"], data["file_id"], data["key"], data["minutes"], opens, closes)
     await ack(call)
-    await bot.send_message(call.from_user.id, f"✅ Test e'lon qilindi. Ochiq: {window_text(opens, closes, now)}\n"
+    await bot.send_message(call.from_user.id, f"✅ Test e'lon qilindi. Ochiq: {window_text(opens, closes, time.time())}\n"
                                               "O'zi ochiladi va yopiladi. Panel: /admin")
 
 
@@ -548,7 +728,13 @@ async def drop_test(call: CallbackQuery, state: FSMContext, bot: Bot):
     await bot.send_message(call.from_user.id, "Bekor qilindi. Panel: /admin")
 
 
-@admin.message(StateFilter(NewTest.pdf, NewTest.key))
+@admin.message(StateFilter(NewTest.key, NewTest.check))
+async def need_key(message: Message):
+    await message.answer("❗️ Rasmdan o'qib bo'lmaydi. Kalitni PDF yoki Word (.docx) fayl qilib yuboring yoki shu yerga yozing:\n"
+                         f"{KEY_FORMAT}\nBekor qilish: /cancel")
+
+
+@admin.message(NewTest.pdf)
 async def need_file(message: Message):
     await message.answer("Iltimos, PDF fayl yuboring. Bekor qilish: /cancel")
 
@@ -570,8 +756,10 @@ async def admin_tests(event: Message | CallbackQuery, state: FSMContext, db: DB,
     tests = db.tests()[:90]
     if not tests:
         return await bot.send_message(event.from_user.id, "Hali test yo'q.")
+    now = time.time()
     await bot.send_message(event.from_user.id, "Qaysi testning natijalari kerak?", reply_markup=keyboard(*[
-        [(f"{PHASE_ICON[phase(t, time.time())]} {t['title']}", f"adm:t:{t['id']}")]
+        [(f"{PHASE_ICON[phase(t, now)]} {t['title']}"
+          + (f" · {day(t['opens'], now)} {hour(t['opens'])}" if phase(t, now) == "waiting" else ""), f"adm:t:{t['id']}")]
         for t in tests
     ]))
 
@@ -806,7 +994,7 @@ async def show_test(bot: Bot, user_id, db: DB, test):
     await bot.send_message(
         user_id,
         f"<b>{escape(test['title'])}</b>\nHolat: {PHASE_ICON[stage]} {label}\n"
-        f"Soat oralig'i: {window}\nHar bir o'quvchiga: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{show_answers(key, key, 1400, '  ')}</code>",
+        f"Vaqti: {window}\nHar bir o'quvchiga: {test['minutes']} daqiqa\nHozir ishlayapti: {working} kishi\nKalit:\n<code>{show_answers(key, key, 1400, '  ')}</code>",
         reply_markup=keyboard(
             [("📊 Natijalarni ko'rish", f"adm:res:{i}"), ("⏱ Vaqtni o'zgartirish", f"adm:min:{i}")],
             [("🔴 Yopish" if is_open else "🟢 Ochish", f"adm:tog:{i}"),
@@ -833,10 +1021,10 @@ async def test_action(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
         elif test["closes"] is None or test["closes"] > now:  # oraliqsiz eski test o'z holicha ochiladi
             db.set_status(test["id"], "open")
         else:  # muddati o'tgan: yangi vaqtsiz ochib bo'lmaydi
-            return await ask_window(bot, chat, state, test)
+            return await ask_new_time(bot, chat, state, test)
         await show_test(bot, chat, db, db.test(test["id"]))
     elif action == "min":
-        await ask_window(bot, chat, state, test)
+        await ask_new_time(bot, chat, state, test)
     elif action == "stop":
         await bot.send_message(
             chat,
@@ -866,13 +1054,11 @@ async def test_action(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
         await send_results(bot, chat, db, test)
 
 
-async def ask_window(bot: Bot, chat, state: FSMContext, test):
-    await state.set_state(EditTest.window)
+async def ask_new_time(bot: Bot, chat, state: FSMContext, test):
+    await state.set_state(EditTest.date)
     await state.set_data({"test_id": test["id"]})
-    await bot.send_message(
-        chat, f"«{escape(test['title'])}» uchun yangi vaqt. {ASK_WINDOW}\n\n"
-              "Test shu vaqtda ochiladi. Boshlab bo'lganlarga ta'sir qilmaydi. Bekor qilish: /cancel"
-    )
+    await ask_date(bot, chat, state, f"«{escape(test['title'])}» uchun yangi sana va vaqt. Boshlab bo'lganlarga "
+                                     "ta'sir qilmaydi. Bekor qilish: /cancel\n\n")
 
 
 async def send_results(bot: Bot, chat, db: DB, test):
@@ -899,17 +1085,16 @@ async def send_results(bot: Bot, chat, db: DB, test):
 
 
 @admin.message(EditTest.minutes)
-async def edit_minutes(message: Message, state: FSMContext, db: DB):
+async def edit_minutes(message: Message, state: FSMContext, db: DB, bot: Bot):
     data = await state.get_data()
-    minutes = await read_minutes(message, window_minutes(data["start"], data["end"]))
-    if minutes is None:
+    minutes = await read_minutes(message, data)
+    if minutes is None or await too_late(bot, message.from_user.id, state, data["closes"]):
         return
     await state.clear()
-    now = time.time()
-    opens, closes = next_window(data["start"], data["end"], now)
+    opens, closes = data["opens"], data["closes"]
     if not db.set_window(data["test_id"], opens, closes, minutes):
         return await message.answer("Test topilmadi. Panel: /admin")
-    await message.answer(f"✅ Ochiq: {window_text(opens, closes, now)}, har bir o'quvchiga {minutes} daqiqa. "
+    await message.answer(f"✅ Ochiq: {window_text(opens, closes, time.time())}, har bir o'quvchiga {minutes} daqiqa. "
                          "Panel: /admin")
 
 
@@ -943,6 +1128,116 @@ async def blocked_button(call: CallbackQuery):
     await ack(call, BLOCKED, show_alert=True)
 
 
+# ---------------------------------------------------------------- yordam
+helper = Router()  # student'dan oldin turadi: savol ism yoki test javobi deb olinmaydi
+HELP_USED = Counter()  # (kun, user_id) -> savollar soni
+
+
+async def asking(message: Message, state: FSMContext):
+    """«Yordam» bosilgan va savol kutilyapti. Alohida bosqich emas: ro'yxatdan o'tish bosqichi joyida qoladi."""
+    return bool((await state.get_data()).get("help"))
+
+
+def running(db: DB, user_id):
+    attempt = db.active(user_id)
+    return attempt if attempt and attempt["deadline"] > time.time() else None
+
+
+def help_status(db: DB, user_id):
+    """Gemini uchun holat. Ism, ID, ball va kalit qo'shilmaydi: savollar tashqi xizmatga ketadi."""
+    now = time.time()
+    lines = [f"Hozir: {full_date(local_date(now))}, soat {hour(now)} (Toshkent)"]
+    if not db.user(user_id):
+        return "\n".join(lines + ["Ro'yxatdan o'tgan, ustoz tasdig'ini kutyapti." if db.pending(user_id)
+                                  else "Hali ro'yxatdan o'tmagan."])
+    attempt = running(db, user_id)
+    if attempt:
+        choice, written = split_types(load(attempt["key"]))
+        lines.append(f"Hozir «{attempt['title']}» testini ishlayapti. Qolgan vaqt: {duration(attempt['deadline'] - now)}.\n"
+                     f"Bu testda variantli savollar: {ranges(choice) or 'yo‘q'}; yoziladigan savollar: {ranges(written) or 'yo‘q'}.")
+    else:
+        lines.append("Ro'yxatdan o'tgan. Hozir test ishlamayapti.")
+    tests = db.available_tests(user_id, now)[:20]
+    lines.append("U hali ishlamagan testlar:" if tests else "U ishlashi mumkin bo'lgan test hozircha yo'q.")
+    for t in tests:
+        window = f", {window_text(t['opens'], t['closes'], now)}" if t["closes"] else ""
+        lines.append(f"- «{t['title']}»: {'hali ochilmagan' if phase(t, now) == 'waiting' else 'ochiq'}{window}, "
+                     f"{t['minutes']} daqiqa")
+    return "\n".join(lines)
+
+
+async def admin_link(bot: Bot, question):
+    """Admin lichkasi. Username bo'lsa, savol yozish maydonida tayyor turadi."""
+    try:
+        username = (await bot.get_chat(SUPPORT_ID)).username
+    except TelegramAPIError as e:
+        log.warning("Admin username'i olinmadi: %s", e)
+        username = None
+    return f"https://t.me/{username}?text={quote(question[:200])}" if username else f"tg://user?id={SUPPORT_ID}"
+
+
+async def send_help(bot: Bot, chat, text, question):
+    again = [InlineKeyboardButton(text="❓ Yana savol", callback_data="help:ask")]
+    contact = [InlineKeyboardButton(text="👤 Adminga yozish", url=await admin_link(bot, question))]
+    try:
+        await bot.send_message(chat, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[again, contact]))
+    except TelegramBadRequest as e:  # admin maxfiylik sozlamasi profil tugmasini taqiqlagan
+        log.warning("Admin tugmasi yuborilmadi: %s", e)
+        await notify(bot, chat, text, InlineKeyboardMarkup(inline_keyboard=[again]))
+
+
+@helper.message(F.text == BTN_HELP)
+@helper.message(Command("help"))
+@helper.callback_query(F.data == "help:ask")
+async def help_start(event: Message | CallbackQuery, state: FSMContext, db: DB, bot: Bot):
+    if isinstance(event, CallbackQuery):
+        await ack(event)
+    user_id = event.from_user.id
+    await state.update_data(help=True)
+    text = ("🆘 <b>Nimani tushunmadingiz?</b>\nSavolingizni yozing, masalan: <i>javobni qanday o'zgartiraman?</i>\n\n"
+            "Ism va telefon raqamingizni yozmang.")
+    attempt = running(db, user_id)
+    if attempt:
+        text += (f"\n\n⏳ Test vaqti to'xtamaydi, qoldi: {duration(attempt['deadline'] - time.time())}. "
+                 "Yozgan savolingiz javob sifatida saqlanmaydi.")
+    await bot.send_message(user_id, text, reply_markup=MENU if db.user(user_id) else HELP_MENU)
+
+
+@helper.message(asking)
+async def help_question(message: Message, state: FSMContext, db: DB, bot: Bot):
+    user_id, question = message.from_user.id, (message.text or "").strip()
+    if not question:
+        return await message.answer("Savolingizni matn qilib yozing.")
+    attempt = db.active(user_id)
+    is_answer = False
+    if attempt:  # «Yordam» ni bosib, savol o'rniga test javobini yozgan
+        try:
+            is_answer = bool(parse_typed(question))
+        except AnswerError:
+            pass
+    if question == BTN_TESTS or question.startswith("/") or is_answer:
+        await state.update_data(help=False)
+        raise SkipHandler  # xabar odatdagi joyiga boradi
+    if len(question) > HELP_LENGTH:
+        return await message.answer(f"Savol juda uzun. {HELP_LENGTH} belgidan qisqaroq qilib yozing.")
+    await state.update_data(help=False)
+
+    used = (local_date(time.time()), user_id)
+    answer = None
+    if HELP_USED[used] < HELP_PER_DAY:
+        HELP_USED[used] += 1
+        try:
+            await bot.send_chat_action(user_id, "typing")
+        except TelegramAPIError as e:
+            log.warning("«Yozmoqda» belgisi yuborilmadi: %s", e)
+        answer = await assistant.ask(question, help_status(db, user_id))
+    text = (f"🤖 {escape(answer[:3000], quote=False)}\n\n<i>Yordam bermadimi? Adminga yozing 👇</i>" if answer
+            else "🤷 Bunga aniq javob topa olmadim. Adminga yozing 👇")
+    if attempt:
+        text += "\n\n⚠️ Bu xabaringiz savol deb olindi, test javobi sifatida saqlanmadi."
+    await send_help(bot, user_id, text, question)
+
+
 # ---------------------------------------------------------------- o'quvchi
 student = Router()
 
@@ -953,11 +1248,12 @@ async def start(message: Message, state: FSMContext, db: DB):
     if user:
         return await message.answer(f"Salom, {escape(user['name'])}!", reply_markup=MENU)
     if db.pending(message.from_user.id):
-        return await message.answer(WAITING)
+        return await message.answer(WAITING, reply_markup=HELP_MENU)
     await state.set_state(Register.name)
     await message.answer(
         "🧬 Biologiya test botiga xush kelibsiz!\n\n"
-        "Ro'yxatdan o'tish uchun <b>ism va familiyangizni</b> yozing.\nMasalan: Ali Valiyev"
+        "Ro'yxatdan o'tish uchun <b>ism va familiyangizni</b> yozing.\nMasalan: Ali Valiyev",
+        reply_markup=HELP_MENU,
     )
 
 
@@ -987,7 +1283,7 @@ async def confirm_name(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot,
     user = call.from_user
     db.add_pending(user.id, name, telegram_name(user))
     await state.clear()
-    await notify(bot, user.id, f"Rahmat, {escape(name)}!\n{WAITING}")
+    await notify(bot, user.id, f"Rahmat, {escape(name)}!\n{WAITING}", HELP_MENU)
     text, buttons = request_card(db, db.pending(user.id))
     for admin_id in admin_ids:
         await notify(bot, admin_id, text, buttons)
@@ -1001,7 +1297,7 @@ async def not_registered(message: Message, db: DB):
 @student.message(not_registered)
 async def unregistered(message: Message, db: DB):
     waiting = db.pending(message.from_user.id)
-    await message.answer(WAITING if waiting else "Avval ro'yxatdan o'ting: /start")
+    await message.answer(WAITING if waiting else "Avval ro'yxatdan o'ting: /start", reply_markup=HELP_MENU)
 
 
 @student.message(F.text == BTN_TESTS)
@@ -1013,7 +1309,9 @@ async def list_tests(message: Message, db: DB):
             f"⏳ Qoldi: {duration(attempt['deadline'] - time.time())}\n\n{how_to(load(attempt['key']))}"
         )
     now = time.time()
-    tests = db.available_tests(message.from_user.id, now)[:90]
+    # Avval ochiqlari, keyin kutilayotganlari ochilish tartibida
+    tests = sorted(db.available_tests(message.from_user.id, now),
+                   key=lambda t: t["opens"] if phase(t, now) == "waiting" else 0)[:90]
     if not tests:
         return await message.answer("Hozircha yangi test yo'q.")
     await message.answer("Testni tanlang:", reply_markup=keyboard(*[
@@ -1056,8 +1354,9 @@ async def test_info(call: CallbackQuery, db: DB, bot: Bot):
 
 
 @student.callback_query(F.data.regexp(r"^go:\d{1,15}$"))
-async def begin(call: CallbackQuery, db: DB, bot: Bot):
+async def begin(call: CallbackQuery, state: FSMContext, db: DB, bot: Bot):
     user_id = call.from_user.id
+    await state.update_data(help=False)  # endi yozilgani savol emas, test javobi
     if not db.user(user_id):
         return await ack(call, "Avval ro'yxatdan o'ting: /start", show_alert=True)
     test = db.test(int(call.data.split(":")[1]))
@@ -1106,7 +1405,7 @@ async def finish(call: CallbackQuery, db: DB, bot: Bot):
     done = db.finish(attempt["id"], "finished", now, grade(attempt))
     await ack(call)
     if done:
-        await notify(bot, call.from_user.id, "🏁 Test yakunlandi.\n\n" + summary(attempt))
+        await notify(bot, call.from_user.id, "🏁 Test yakunlandi.\n\n" + summary(attempt), MENU)
 
 
 @student.message(F.text)
@@ -1125,7 +1424,7 @@ async def receive_answers(message: Message, db: DB, bot: Bot):
     key = load(attempt["key"])
     total = len(key)
     try:
-        given = parse_student(message.text, key)
+        given, problems = read_student(message.text, key)
     except AnswerError as e:
         return await message.answer(f"❗️ {escape(str(e), quote=False)} Javoblar saqlanmadi.\n\n{how_to(key, short=True)}")
 
@@ -1134,6 +1433,8 @@ async def receive_answers(message: Message, db: DB, bot: Bot):
     db.save_answers(attempt["id"], merged)
     empty = [str(n) for n in range(1, total + 1) if n not in merged]
     text = f"💾 Saqlandi ({len(merged)}/{total}):\n<code>{show_answers(merged, key, sep='  ')}</code>\n"
+    if problems:
+        text = (f"⚠️ <b>Tushunilmadi:</b>\n{shorten(problems, chr(10), 400)}\n{how_to(key, short=True)}\n\n") + text
     changed = [f"{n}: {before[n]} → {a}" for n, a in given.items() if before.get(n, a) != a]
     if changed:
         text += "\n🔄 O'zgartirildi: " + shorten(changed, ", ", 500)
@@ -1179,12 +1480,12 @@ def build_dispatcher(db: DB, admin_ids: set[int]) -> Dispatcher:
     entry = Router()
     for observer in (blocked.message, blocked.edited_message, blocked.callback_query):
         observer.filter(is_blocked)
-    for router in (admin_menu, admin, blocked, entry, student):
+    for router in (admin_menu, admin, blocked, entry, helper, student):
         router.message.filter(F.chat.type == "private")
         router.edited_message.filter(F.chat.type == "private")
     entry.message.register(start, CommandStart())
     dp.errors.register(on_error)
-    dp.include_routers(admin_menu, admin, blocked, entry, student)
+    dp.include_routers(admin_menu, admin, blocked, entry, helper, student)
     return dp
 
 
@@ -1211,6 +1512,13 @@ async def main():
     db = DB(db_path())
     bot = Bot(token, default=DefaultBotProperties(parse_mode="HTML"))
     dp = build_dispatcher(db, {int(i) for i in raw_ids.split(",")})
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        log.warning("GEMINI_API_KEY yo'q: «Yordam» savollarni to'g'ridan-to'g'ri adminga yo'naltiradi.")
+    try:  # eski foydalanuvchilarda yangi pastki tugma hali yo'q, /help ularga darhol ko'rinadi
+        await bot.set_my_commands([BotCommand(command="start", description="Boshlash"),
+                                   BotCommand(command="help", description="Yordam")])
+    except TelegramAPIError as e:
+        log.warning("Buyruqlar ro'yxati o'rnatilmadi: %s", e)
     timer = asyncio.create_task(watch_deadlines(bot, db, dp["admin_ids"]))
     try:
         await dp.start_polling(bot)
